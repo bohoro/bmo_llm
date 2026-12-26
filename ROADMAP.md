@@ -35,7 +35,7 @@ Establish a clean Python/PyTorch project and measure our actual Mac M4 MPS speed
 
 ---
 
-## Phase 1 — Tokenization & Pretraining Data Pipeline
+## Phase 1 — Tokenization & Pretraining Data Pipeline ✅
 
 Build deep intuition for how raw text becomes token IDs, then construct a fast, reproducible binary data pipeline that never bottlenecks MPS.
 
@@ -49,12 +49,12 @@ Build deep intuition for how raw text becomes token IDs, then construct a fast, 
 - [x] Built [src/bmo_llm/tokenizer.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/tokenizer.py) + [scripts/train_tokenizer.py](file:///Users/bohoro/Documents/github/bmo_llm/scripts/train_tokenizer.py) with Llama-3/GPT-4 digit-aware regex and 16 reserved special tokens (`IDs 0..15`, ready for V2 chat).
 - [x] Trained foundational `data/tokenizer/bmo_32k.json` on **1.5 GiB** multi-domain mix (**75%** `FineWeb-Edu`, **15%** `codeparrot-clean`, **10%** `TinyStories`; 456,300 docs in 68.9s) and verified with `tests/test_tokenizer.py`.
 
-### 1C. Pretraining Data Pipeline (`TinyStories` → `FineWeb-Edu`)
-- [ ] Build a streaming/tokenizing script that writes flat binary shards (`.bin` / `numpy.memmap` of `uint16`/`uint32`) with strict train/val splits (document-level split to avoid leakage).
-- [ ] Implement a lightweight PyTorch `Dataset` / batch sampler that packs sequences with `<|endoftext|>` document boundaries and yields `(x, y)` next-token pairs of shape `(B, T)`.
-- [ ] **Verify & Profile:** Inspect decoded batches visually (verify target `y` is shifted by 1 from `x`), check zero train/val overlap, and benchmark dataloader throughput (ensure data loading is <2% of step time).
+### 1C. Pretraining Data Pipeline (`TinyStories` → `FineWeb-Edu`) ✅
+- [x] Built [scripts/prepare_data.py](file:///Users/bohoro/Documents/github/bmo_llm/scripts/prepare_data.py) streaming into flat `uint16` binary shards (`data/tinystories/`: `train` = **449.5M tokens** across 5 shards at `4.23 bytes/tok`, `val` = **4.53M tokens** at `4.25 bytes/tok`, strict disjoint official splits).
+- [x] Built [src/bmo_llm/data.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/data.py) (`TokenShardDataset` via `np.memmap`, `create_dataloader`, `load_dataset_meta`) packing sequences with `<|endoftext|>` boundaries and yielding `(x, y)` pairs of shape `(B, T)`.
+- [x] **Verify & Profile:** `22/22` tests passing (`tests/test_data.py`), visually inspected shifted `(x, y)` batches with `<|endoftext|>` boundaries, and benchmarked dataloader + MPS transfer at **0.53 ms/batch (15.4M tok/s)** — ~0.2% of a training step (well under our <2% target).
 
-**Exit Gate:** Verified BPE understanding + tokenized `TinyStories` train/val shards ready on disk + fast dataloader passing unit tests.
+**Exit Gate:** Verified BPE understanding + foundational `bmo_32k` tokenizer trained + `TinyStories` train/val shards ready on disk + fast dataloader passing unit tests. ✅
 
 ---
 
