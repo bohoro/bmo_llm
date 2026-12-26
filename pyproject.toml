@@ -5,8 +5,10 @@ description = "Educational LLM co-built from off-the-shelf PyTorch components on
 readme = "ROADMAP.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "datasets>=3.0",
     "numpy>=2.0",
     "tensorboard>=2.18",
+    "tokenizers>=0.20",
     "torch>=2.5",
 ]
 

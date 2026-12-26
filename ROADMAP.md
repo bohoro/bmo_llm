@@ -39,10 +39,10 @@ Establish a clean Python/PyTorch project and measure our actual Mac M4 MPS speed
 
 Build deep intuition for how raw text becomes token IDs, then construct a fast, reproducible binary data pipeline that never bottlenecks MPS.
 
-### 1A. Educational BPE Tokenizer (From Scratch)
-- [ ] Implement a minimal byte-level BPE trainer, encoder, and decoder on a small text sample.
-- [ ] Inspect merge tables, compression ratio (bytes/token), UTF-8 handling, and special tokens (`<|endoftext|>`).
-- [ ] **Verify:** Round-trip lossless test (`decode(encode(text)) == text`) on edge cases (Unicode, emojis, whitespace, repeated spaces).
+### 1A. Educational BPE Tokenizer (From Scratch) ✅
+- [x] Implement a minimal byte-level BPE trainer, encoder, and decoder on a small text sample (`src/bmo_llm/bpe.py`).
+- [x] Inspect merge tables, compression ratio (bytes/token), UTF-8 handling, and special tokens (`<|endoftext|>`).
+- [x] **Verify:** Round-trip lossless test (`decode(encode(text)) == text`) on edge cases (Unicode, emojis, whitespace, repeated spaces) (`tests/test_bpe.py`, `13/13` passing).
 
 ### 1B. Production Tokenizer & Vocab-Size Tradeoff
 - [ ] Choose our fast helper tokenizer (`tiktoken` or Hugging Face `tokenizers`) and analyze the **vocab size vs. embedding parameter budget** tradeoff at 50M–150M scale (and whether to tie input/output embeddings).
