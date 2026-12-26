@@ -44,8 +44,10 @@ Build deep intuition for how raw text becomes token IDs, then construct a fast, 
 - [x] Inspect merge tables, compression ratio (bytes/token), UTF-8 handling, and special tokens (`<|endoftext|>`).
 - [x] **Verify:** Round-trip lossless test (`decode(encode(text)) == text`) on edge cases (Unicode, emojis, whitespace, repeated spaces) (`tests/test_bpe.py`, `13/13` passing).
 
-### 1B. Production Tokenizer & Vocab-Size Tradeoff
-- [ ] Choose our fast helper tokenizer (`tiktoken` or Hugging Face `tokenizers`) and analyze the **vocab size vs. embedding parameter budget** tradeoff at 50M–150M scale (and whether to tie input/output embeddings).
+### 1B. Production Tokenizer & Vocab-Size Tradeoff ✅
+- [x] Analyzed vocab size vs. embedding budget at Nano (~20M) & Flagship (~70M) scale; locked in `vocab_size = 32,768` (`uint16`, power-of-2, ~76% of Flagship params in Transformer layers).
+- [x] Built [src/bmo_llm/tokenizer.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/tokenizer.py) + [scripts/train_tokenizer.py](file:///Users/bohoro/Documents/github/bmo_llm/scripts/train_tokenizer.py) with Llama-3/GPT-4 digit-aware regex and 16 reserved special tokens (`IDs 0..15`, ready for V2 chat).
+- [x] Trained foundational `data/tokenizer/bmo_32k.json` on **1.5 GiB** multi-domain mix (**75%** `FineWeb-Edu`, **15%** `codeparrot-clean`, **10%** `TinyStories`; 456,300 docs in 68.9s) and verified with `tests/test_tokenizer.py`.
 
 ### 1C. Pretraining Data Pipeline (`TinyStories` → `FineWeb-Edu`)
 - [ ] Build a streaming/tokenizing script that writes flat binary shards (`.bin` / `numpy.memmap` of `uint16`/`uint32`) with strict train/val splits (document-level split to avoid leakage).

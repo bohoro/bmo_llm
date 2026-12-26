@@ -8,7 +8,7 @@ dependencies = [
     "datasets>=3.0",
     "numpy>=2.0",
     "tensorboard>=2.18",
-    "tokenizers>=0.20",
+    "tokenizers>=0.20,<1.0",
     "torch>=2.5",
 ]
 
