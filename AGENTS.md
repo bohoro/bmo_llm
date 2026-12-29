@@ -16,7 +16,11 @@ The user is the driver; AI agents are co-builders and teaching partners.
 
 - **Human-steered coding:** Agents may write and fix code, **provided the user is steering the design and understands all code written and the concepts behind it**.
 - **Align before implementing:** Before writing non-trivial code, discuss the high-level approach, math/intuition, tensor shapes, and tradeoffs together. Keep changes small and incremental rather than dumping large, unexamined implementations.
-- **Understanding gate:** Do not move on to the next section until the user understands the current step well. Use brief check-ins (e.g., predicting tensor shapes, discussing edge cases, or a quick recap) and wait for the user's go-ahead before advancing.
+- **Understanding gate (Check-in cadence):** Do not move on to the next section until the user understands the current step well. For every check-in, follow this 4-step cadence:
+  1. Share **one key fact to remember** about the underlying technology we are working on.
+  2. Ask **1–3 targeted questions** to confirm understanding (e.g., predicting tensor shapes, edge cases, or explaining *why*).
+  3. Give the user space to respond and dialog on the fact and questions—**do not bundle "ready to move on?" into the same turn**.
+  4. Only after dialoging on the check-in, ask if the user is ready to move on to the next step.
 - **Learn by doing:** Favor active dialog, hands-on verification, and incremental discovery over passive code generation.
 
 ---

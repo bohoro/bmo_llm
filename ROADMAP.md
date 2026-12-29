@@ -58,32 +58,29 @@ Build deep intuition for how raw text becomes token IDs, then construct a fast, 
 
 ---
 
-## Phase 2 — Modern LLM Architecture (Build & Verify Piece-by-Piece)
+## Phase 2 — Modern LLM Architecture (Build & Verify Piece-by-Piece) ✅
 
 Implement a clean, readable **Llama/Qwen-style** Transformer from PyTorch primitives. Every sub-module is aligned on math/shapes first, then implemented and tested before moving to the next.
 
-- [ ] **Model Config & Parameter Accounting:** Dataclass config (`d_model`, `n_layers`, `n_heads`, `n_kv_heads`, `d_ff`, `vocab_size`, `max_seq_len`, `rope_theta`, `tie_weights`) + exact parameter count, memory estimator, and `flops_per_token()` helper (for live MFU tracking).
-- [ ] **Token Embeddings & LM Head:** `nn.Embedding` → hidden states `(B, T, D)` and output projection `(B, T, V)` (plus optional weight tying).
-- [ ] **RMSNorm:** Pre-norm layer without mean-centering; understand `eps` and `float32` upcasting for numerical stability.
-- [ ] **Rotary Positional Embeddings (RoPE):** Precomputed `cos`/`sin` caches and rotation applied to `Q` and `K` — understand relative-position inner products.
-- [ ] **Grouped-Query Attention (GQA):**
-  - Projections for `Q` (`n_heads`) and `K, V` (`n_kv_heads`), head reshaping `(B, H, T, D_h)`.
-  - Implement explicit manual causal attention first (dot product, scaling by $1/\sqrt{d_h}$, causal mask, softmax) to verify math, then compare & benchmark against `F.scaled_dot_product_attention(..., is_causal=True)` on MPS.
-  - Optional: explore **QK-Norm** for training stability.
-- [ ] **SwiGLU Feed-Forward Network:** Gate, up, and down projections (`SiLU(xW_g) * (xW_u)`) and why hidden dim is typically scaled by $\sim \frac{8}{3} d_{\text{model}}$ (rounded to hardware-friendly multiples).
-- [ ] **Transformer Block & Full LM:** Pre-norm residual connections, weight initialization (including scaled residual output init), and forward pass returning logits + optional cross-entropy loss.
-- [ ] **Inference & KV-Cache:** Autoregressive generation (greedy, temperature, top-k, top-p) + KV-cache implementation.
+- [x] **Model Config & Parameter Accounting ([src/bmo_llm/config.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/config.py)):** Frozen `kw_only` `ModelConfig` + exact parameter count (`bmo_nano` 25.17M, `bmo_flagship` 73.16M), memory estimator, and `flops_per_token()` helper (for live MFU tracking).
+- [x] **Token Embeddings & LM Head ([src/bmo_llm/model.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/model.py)):** `nn.Embedding` → hidden states `(B, T, D)` and bias-free `lm_head` projection `(B, T, V)` with optional weight tying.
+- [x] **RMSNorm ([src/bmo_llm/norm.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/norm.py)):** Fused `F.rms_norm` with matched weight dtype (benchmarked 14× faster forward on MPS with zero fallback warnings; verified against manual FP32 reference).
+- [x] **Rotary Positional Embeddings ([src/bmo_llm/rope.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/rope.py)):** Precomputed FP32 `cos`/`sin` caches with pure real half-split rotation directly in `x.dtype` (benchmarked 2.8×–3.5× faster on MPS).
+- [x] **Grouped-Query Attention ([src/bmo_llm/attention.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/attention.py)):** Bias-free GQA projections (`Q`, `K`, `V`, `O`), optional per-head QK-Norm, RoPE, KV-cache (stored post-RoPE / pre-expansion), explicit manual causal attention (`use_sdpa=False`) verified against fused `F.scaled_dot_product_attention(..., enable_gqa=True)` (benchmarked 3.9× faster fwd / 1.8× faster fwd+bwd on MPS).
+- [x] **SwiGLU Feed-Forward Network ([src/bmo_llm/ffn.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/ffn.py)):** Bias-free `W_down(SiLU(W_gate(x)) * W_up(x))` with `d_ff ≈ (8/3) d_model` rounded to multiples of 128.
+- [x] **Transformer Block & Full LM ([src/bmo_llm/model.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/model.py)):** Pre-norm residual `TransformerBlock`, `BMOLM` with depth-scaled residual output init (`0.02 / sqrt(2 * n_layers)`), non-persistent RoPE buffers, and FP32 cross-entropy loss.
+- [x] **Inference & KV-Cache ([src/bmo_llm/model.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/model.py)):** Autoregressive `generate()` with greedy, temperature, top-k, top-p, EOS stopping, and KV-cache support.
 
-**Unit Tests & Sanity Checks (Phase 2):**
-- [ ] Exact tensor shape checks for every module.
-- [ ] **Causality test:** Modifying token $t+1$ must have zero effect on logits at positions $\le t$ (and zero gradient leakage).
-- [ ] **RoPE relative-position test:** Dot product between rotated `q` at pos $m$ and `k` at pos $n$ depends only on $m - n$.
-- [ ] **Manual attention vs. SDPA equivalence test** (within numerical tolerance).
-- [ ] **KV-cache equivalence test:** Cached step-by-step decoding matches full uncached forward pass.
-- [ ] **Initial loss check:** Untrained model cross-entropy loss at step 0 is $\approx \ln(\text{vocab\_size})$.
-- [ ] **Gradient flow check:** Every trainable parameter receives finite, non-zero gradients after one backward pass.
+**Unit Tests & Sanity Checks (Phase 2 — `61/61` passing in `3.00s`):**
+- [x] Exact tensor shape & integer parameter count checks (`tests/test_config.py`, `tests/test_model.py` — verified exact match for `bmo_nano` and `bmo_flagship`).
+- [x] **Causality test:** Modifying future tokens has zero effect on earlier logits and zero gradient leakage (`tests/test_attention.py`, `tests/test_model.py`).
+- [x] **RoPE relative-position test:** `dot(RoPE(q, m), RoPE(k, n))` depends only on `m - n` (`tests/test_rope.py`).
+- [x] **Manual attention vs. SDPA equivalence test** (forward & gradients, `tests/test_attention.py`, `tests/test_model.py`).
+- [x] **KV-cache equivalence test:** Cached greedy generation matches uncached pass token-for-token (`tests/test_model.py`).
+- [x] **Initial loss check:** Step-0 cross-entropy loss is $\approx \ln(\text{vocab\_size})$ (`tests/test_model.py`).
+- [x] **Gradient flow check:** Every trainable parameter receives finite, non-zero gradients on both CPU and MPS BF16 (`tests/test_model.py`).
 
-**Exit Gate:** All Phase 2 unit tests pass on both CPU and MPS; model generates random tokens smoothly with and without KV-cache.
+**Exit Gate:** All Phase 2 unit tests pass on both CPU and MPS; model generates random tokens smoothly with and without KV-cache. ✅
 
 ---
 
