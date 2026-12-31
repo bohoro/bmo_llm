@@ -84,25 +84,28 @@ Implement a clean, readable **Llama/Qwen-style** Transformer from PyTorch primit
 
 ---
 
-## Phase 3 — Training Loop, MPS Optimization & Profiling
+## Phase 3 — Training Loop, MPS Optimization & Profiling ✅
 
 Turn our verified model into a fast, rock-solid training engine tailored to 48 GB Unified Memory on Mac M4.
 
-- [ ] **Sanity Check #1 — Overfit One Batch:** Train on a single fixed batch and drive loss near 0.0 (proves optimizer, masking, shifting, and gradients are bug-free).
-- [ ] **Core Training Loop:**
-  - `AdamW` with proper **decoupled weight decay parameter groups** (decay 2D weights; no weight decay on 1D norms/biases).
-  - **Learning rate schedule:** Linear warmup + Cosine decay (or WSD — Warmup-Stable-Decay, great for flexible run lengths).
-  - **Gradient accumulation** to decouple micro-batch size (memory) from effective global batch size (tokens/step).
-  - **Gradient norm clipping** (`clip_grad_norm_`) + logging gradient norms & parameter update ratios.
-  - **Checkpointing & deterministic resume:** Save/load model, optimizer, scheduler, RNG states, and step metadata.
-  - **Live Training Visualization (TensorBoard):** Log train/val loss, BPB, learning rate, gradient norms, **tokens/sec, MFU (%)** (against our measured M4 Pro BF16 peak), MPS memory (`current_allocated_memory` / `driver_allocated_memory`), and periodic generated text samples via `torch.utils.tensorboard.SummaryWriter` (plus a local JSONL mirror for easy scripting/archiving), enabling real-time run monitoring and side-by-side ablation comparisons.
-- [ ] **MPS Precision & Performance Profiling:**
-  - Compare `float32` vs. `torch.autocast(device_type="mps", dtype=torch.bfloat16)` vs. `float16` (check loss stability, NaN behavior, and throughput).
-  - Profile forward/backward/optimizer breakdown using `torch.mps.synchronize()` and PyTorch Profiler; detect any silent CPU fallbacks.
-  - Tune micro-batch size, sequence length, gradient checkpointing (if needed), and vocab padding multiples for max **tokens/sec** and **MFU** within safe unified memory bounds.
-  - Check whether `torch.compile` helps or hurts on our current PyTorch + MPS version.
+- [x] **Sanity Check #1 — Overfit One Batch (`tests/test_optim.py`):** Verified single-batch overfit on MPS BF16 from $\approx \ln(V)$ down to `< 0.1` (plus live 50-step `bmo_nano` check on real `TinyStories`: `10.49 → 2.48`).
+- [x] **Core Training Loop ([src/bmo_llm/optim.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/optim.py), [src/bmo_llm/train.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/train.py), [scripts/train.py](file:///Users/bohoro/Documents/github/bmo_llm/scripts/train.py)):**
+  - `AdamW` (`betas=(0.9, 0.95)`, `eps=1e-8`) with decoupled weight decay (2D+ weights decayed, 1D norms undecayed, optional `decay_embeddings=False`), plus optional auxiliary **z-loss** (`z_loss_weight`).
+  - Stateless LR scheduler supporting both **Cosine** and **WSD** (Warmup–Stable–Decay).
+  - Gradient accumulation (`(loss / accum).backward()`), verified mathematically equivalent to single large batches (`tests/test_train.py`).
+  - Global gradient norm clipping (`clip_grad_norm_`) logging pre-clip L2 `train/grad_norm` + NaN/Inf guard before `optimizer.step()`.
+  - Atomic single-write checkpointing (`*.tmp` + `os.replace`) with hard-linked `latest.pt`, rolling `keep_last_k` pruning, `best.pt` (`best_val_loss` persisted across resume), pinned WSD pre-cooldown checkpoint (`ckpt_pre_cooldown_step_*.pt`), graceful `KeyboardInterrupt` rollback & save, and **O(1) deterministic resume** (`DeterministicBatchStream` persisting `(epoch, micro_batch_idx)` + full RNG state; isolated eval/sampling RNG; windowed MPS timing with zero per-step sync bubbles).
+  - **Live Training Visualization (TensorBoard + JSONL):** Logs `train/loss`, split-specific `train/bpb` & `val/bpb`, `val/loss`, `val/perplexity`, `train/lr`, `train/grad_norm`, `perf/tokens_per_sec`, `perf/mfu_pct`, `perf/step_ms`, `memory/mps_allocated_gib`, `memory/mps_driver_gib`, and periodic KV-cached text samples.
+- [x] **MPS Precision & Performance Profiling ([scripts/profile_mps.py](file:///Users/bohoro/Documents/github/bmo_llm/scripts/profile_mps.py)):**
+  - Confirmed **zero CPU fallbacks** under `PYTORCH_ENABLE_MPS_FALLBACK=0`.
+  - **BF16 vs. FP32 (`bmo_nano B=8, T=512`):** BF16 is faster (`21,933` vs. `20,976 tok/s`) and uses 23% less driver memory (`3.13` vs. `4.08 GiB`).
+  - **Optimal eager micro-batch configs (BF16):**
+    - **`bmo_nano` (`25.2M, T=512`):** `B=16` → **`22,100 tok/s` (`49.9% MFU`)**, `0.39 GiB` alloc / `6.19 GiB` driver.
+    - **`bmo_flagship` (`73.2M, T=512`):** `B=16` → **`8,253 tok/s` (`55.0% MFU`)**, `1.09 GiB` alloc / `10.86 GiB` driver.
+    - **`bmo_flagship` (`73.2M, T=1024`):** `B=8` → **`6,835 tok/s` (`51.3% MFU`)**, `1.09 GiB` alloc / `10.86 GiB` driver.
+  - **MPS Feature Probes (PyTorch 2.16):** `AdamW(fused=True)` is **supported**; **`torch.compile()` is supported and boosts `bmo_nano B=16, T=512` to `27,982 tok/s` (`63.1% MFU`, `+26.6%` speedup!)**.
 
-**Exit Gate:** Stable, resumable training loop + documented MPS profiling report (tok/s, peak memory GB, optimal dtype & batch config).
+**Exit Gate:** Stable, resumable training loop (`72/72` tests passing) + documented MPS profiling report (tok/s, peak memory GB, optimal dtype & batch config). ✅
 
 ---
 
@@ -124,7 +127,7 @@ Build a lightweight, reusable eval runner before kicking off long runs:
 ### 4B. Stage 1 — `TinyStories` End-to-End Run (Nano: ~15M–30M)
 - [ ] Run a fast 15–60 min training run on `TinyStories` to validate the full loop end-to-end.
 - [ ] Inspect loss curves, grad norms, throughput, and generated stories.
-- [ ] Run 2–3 targeted **ablation / tuning experiments** (e.g., learning rate sweep, weight tying vs. untied, GQA head ratio, or QK-Norm), comparing curves side-by-side in **TensorBoard** to lock in our best recipe before spending flagship compute.
+- [ ] Run 2–3 targeted **ablation / tuning experiments** (e.g., learning rate sweep, **AdamW vs. Muon** — Newton-Schulz orthogonalized momentum on 2D hidden weights + AdamW on embeddings/head/norms, **Cosine vs. WSD** cooldown, weight tying vs. untied, or QK-Norm), comparing curves side-by-side in **TensorBoard** to lock in our best recipe before spending flagship compute.
 
 ### 4C. Stage 2 — `FineWeb-Edu` Flagship Run (~50M–150M)
 - [ ] Prepare tokenized `FineWeb-Edu` shards sized to our calibrated Chinchilla/over-trained token budget (e.g., 1B–3B+ tokens depending on Phase 0 throughput).

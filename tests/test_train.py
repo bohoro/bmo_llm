@@ -1,0 +1,412 @@
+"""Unit tests for Chunk 3.2 training loop, grad accum, BPB, retention, and exact resume."""
+
+import json
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from bmo_llm.config import ModelConfig
+from bmo_llm.data import TokenShardDataset
+from bmo_llm.model import BMOLM
+from bmo_llm.optim import build_adamw
+from bmo_llm.tokenizer import train_bpe_tokenizer
+from bmo_llm.train import (
+    DeterministicBatchStream,
+    TrainConfig,
+    loss_to_bpb,
+    run_training,
+    train_step,
+)
+
+
+def _make_synthetic_dataset(
+    root: Path,
+    *,
+    vocab_size: int = 256,
+    train_tokens: int = 2048,
+    val_tokens: int = 512,
+    train_bpt: float = 4.0,
+    val_bpt: float = 4.5,
+) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(0)
+    rng.integers(0, vocab_size, size=train_tokens, dtype=np.uint16).tofile(root / "train_000.bin")
+    rng.integers(0, vocab_size, size=val_tokens, dtype=np.uint16).tofile(root / "val_000.bin")
+    meta = {
+        "dataset": "synthetic",
+        "vocab_size": vocab_size,
+        "eot_id": 0,
+        "dtype": "uint16",
+        "train": {"tokens": train_tokens, "bytes_per_token": train_bpt},
+        "val": {"tokens": val_tokens, "bytes_per_token": val_bpt},
+    }
+    (root / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def _tiny_model_config() -> ModelConfig:
+    return ModelConfig(
+        vocab_size=256,
+        d_model=48,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=96,
+        max_seq_len=16,
+        tie_weights=True,
+        qk_norm=True,
+    )
+
+
+def test_loss_to_bpb_exact_formula() -> None:
+    assert math.isclose(loss_to_bpb(math.log(2.0) * 4.0, 4.0), 1.0, rel_tol=1e-9)
+    with pytest.raises(ValueError):
+        loss_to_bpb(2.0, 0.0)
+
+
+def test_grad_accumulation_matches_single_large_batch(tmp_path: Path) -> None:
+    """1 step of (micro=8, accum=1) matches (micro=2, accum=4); returns 0-D device tensors."""
+    _make_synthetic_dataset(tmp_path / "data")
+    cfg = _tiny_model_config()
+    ds = TokenShardDataset.from_dir(tmp_path / "data", "train", seq_len=16)
+    device = torch.device("cpu")
+
+    torch.manual_seed(123)
+    m_full = BMOLM(cfg).to(device)
+    m_acc = BMOLM(cfg).to(device)
+    m_acc.load_state_dict(m_full.state_dict())
+
+    opt_full = build_adamw(m_full, lr=1e-3, weight_decay=0.1)
+    opt_acc = build_adamw(m_acc, lr=1e-3, weight_decay=0.1)
+
+    stream_full = DeterministicBatchStream(ds, batch_size=8, seed=7)
+    stream_acc = DeterministicBatchStream(ds, batch_size=2, seed=7)
+
+    tc_full = TrainConfig(
+        data_dir=str(tmp_path / "data"),
+        run_dir=str(tmp_path / "r1"),
+        seq_len=16,
+        micro_batch_size=8,
+        grad_accum_steps=1,
+        max_steps=1,
+        dtype="float32",
+        grad_clip=10.0,
+    )
+    tc_acc = TrainConfig(
+        data_dir=str(tmp_path / "data"),
+        run_dir=str(tmp_path / "r2"),
+        seq_len=16,
+        micro_batch_size=2,
+        grad_accum_steps=4,
+        max_steps=1,
+        dtype="float32",
+        grad_clip=10.0,
+    )
+
+    out_full = train_step(m_full, opt_full, stream_full, train_config=tc_full, lr=1e-3, device=device)
+    out_acc = train_step(m_acc, opt_acc, stream_acc, train_config=tc_acc, lr=1e-3, device=device)
+
+    # train_step must return 0-D tensors (no eager .item() host-device sync inside the loop).
+    assert isinstance(out_full["ce_loss"], torch.Tensor) and out_full["ce_loss"].ndim == 0
+    assert isinstance(out_full["grad_norm"], torch.Tensor) and out_full["grad_norm"].ndim == 0
+
+    assert math.isclose(
+        out_full["ce_loss"].item(), out_acc["ce_loss"].item(), rel_tol=1e-5, abs_tol=1e-5
+    )
+    assert math.isclose(
+        out_full["grad_norm"].item(), out_acc["grad_norm"].item(), rel_tol=1e-4, abs_tol=1e-4
+    )
+    for p1, p2 in zip(m_full.parameters(), m_acc.parameters()):
+        assert torch.allclose(p1, p2, atol=1e-5, rtol=1e-4)
+
+
+def test_deterministic_resume_and_sampling_isolation(tmp_path: Path) -> None:
+    """Continuous steps 0..6 must match 0..3 -> save -> reload -> 3..6, even with text sampling."""
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir, train_bpt=4.0, val_bpt=4.5)
+    cfg = _tiny_model_config()
+    device = torch.device("cpu")
+    tok = train_bpe_tokenizer(
+        ["Once upon a time BMO played a game."] * 20, vocab_size=256, show_progress=False
+    )
+
+    tc_full = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "run_full"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=6,
+        warmup_steps=2,
+        max_lr=1e-3,
+        min_lr=1e-4,
+        z_loss_weight=1e-4,
+        decay_embeddings=False,
+        dtype="float32",
+        log_interval=1,
+        eval_interval=3,
+        eval_batches=2,
+        sample_interval=2,
+        sample_prompt="Once",
+        sample_max_new_tokens=8,
+        sample_temperature=0.8,
+        checkpoint_interval=3,
+        seed=99,
+    )
+    res_full = run_training(cfg, tc_full, device=device, tokenizer=tok, quiet=True)
+
+    tc_resume = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "run_resumed"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=6,
+        warmup_steps=2,
+        max_lr=1e-3,
+        min_lr=1e-4,
+        z_loss_weight=1e-4,
+        decay_embeddings=False,
+        dtype="float32",
+        log_interval=1,
+        eval_interval=3,
+        eval_batches=2,
+        sample_interval=0,
+        checkpoint_interval=6,
+        seed=99,
+    )
+    ckpt_step3 = tmp_path / "run_full" / "checkpoints" / "ckpt_step_000003.pt"
+    res_resumed = run_training(cfg, tc_resume, device=device, resume_from=ckpt_step3, quiet=True)
+
+    assert res_full["tokens_seen"] == res_resumed["tokens_seen"] == 6 * 4 * 2 * 16
+    assert math.isclose(
+        res_full["last_metrics"]["train/loss"],
+        res_resumed["last_metrics"]["train/loss"],
+        rel_tol=1e-6,
+        abs_tol=1e-6,
+    )
+    assert math.isclose(
+        res_full["last_metrics"]["val/loss"],
+        res_resumed["last_metrics"]["val/loss"],
+        rel_tol=1e-6,
+        abs_tol=1e-6,
+    )
+    assert math.isclose(
+        res_full["last_metrics"]["train/bpb"],
+        loss_to_bpb(res_full["last_metrics"]["train/loss"], 4.0),
+        rel_tol=1e-9,
+    )
+    assert math.isclose(
+        res_full["last_metrics"]["val/bpb"],
+        loss_to_bpb(res_full["last_metrics"]["val/loss"], 4.5),
+        rel_tol=1e-9,
+    )
+    for p1, p2 in zip(res_full["model"].parameters(), res_resumed["model"].parameters()):
+        assert torch.allclose(p1, p2, atol=1e-6)
+
+    tb_files = list((tmp_path / "run_full" / "tb").glob("events.out.tfevents.*"))
+    assert len(tb_files) >= 1
+    lines = (tmp_path / "run_full" / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 6
+    parsed = json.loads(lines[-1])
+    assert "perf/mfu_pct" in parsed and "train/z_loss" in parsed
+
+
+def test_checkpoint_retention_wsd_pin_and_best_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify keep_last_k pruning, hard-linked latest.pt, WSD pre-cooldown pin, and best_val_loss resume."""
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir)
+    cfg = _tiny_model_config()
+    device = torch.device("cpu")
+
+    # Control validation losses cleanly: step 2 -> 5.0 (best), step 4 -> 4.0 (best),
+    # step 6 -> 4.5 (worse), step 8 -> 4.2 (worse), step 10 -> 4.1 (worse).
+    val_losses = iter([5.0, 4.0, 4.5, 4.2, 4.1, 4.8, 3.5])
+    monkeypatch.setattr("bmo_llm.train.evaluate", lambda *a, **kw: next(val_losses))
+
+    run_dir = tmp_path / "run_wsd"
+    tc = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(run_dir),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        max_steps=10,
+        warmup_steps=1,
+        schedule="wsd",
+        decay_frac=0.20,  # decay_start = 8 -> pins ckpt_pre_cooldown_step_000008.pt
+        dtype="float32",
+        log_interval=5,   # tests windowed logging across multiple back-to-back steps
+        eval_interval=2,
+        eval_batches=2,
+        sample_interval=0,
+        checkpoint_interval=2,
+        keep_last_k=2,
+        save_best=True,
+        seed=11,
+    )
+    res = run_training(cfg, tc, device=device, quiet=True)
+    assert math.isclose(res["best_val_loss"], 4.0)
+
+    ckpt_dir = run_dir / "checkpoints"
+    # Periodic checkpoints at 2, 4, 6 must be pruned; only 8 and 10 remain.
+    remaining_steps = sorted(p.name for p in ckpt_dir.glob("ckpt_step_*.pt"))
+    assert remaining_steps == ["ckpt_step_000008.pt", "ckpt_step_000010.pt"]
+
+    # Special checkpoints must NEVER be pruned.
+    latest_path = ckpt_dir / "latest.pt"
+    best_path = ckpt_dir / "best.pt"
+    pin_path = ckpt_dir / "ckpt_pre_cooldown_step_000008.pt"
+    assert latest_path.exists()
+    assert best_path.exists()
+    assert pin_path.exists()
+
+    # Single serialization: latest.pt hard-links directly to ckpt_step_000010.pt (same inode).
+    assert os.stat(latest_path).st_ino == os.stat(ckpt_dir / "ckpt_step_000010.pt").st_ino
+
+    # Verify best.pt came from step 4 (val_loss=4.0), not step 10 (val_loss=4.1).
+    best_ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
+    assert best_ckpt["step"] == 4
+    assert math.isclose(best_ckpt["best_val_loss"], 4.0)
+
+    # Resume from latest.pt (step 10 -> 14): step 12 gets val_loss=4.8 (must NOT overwrite best.pt),
+    # step 14 gets val_loss=3.5 (MUST update best_val_loss and best.pt!).
+    tc_ext = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(run_dir),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        max_steps=14,
+        warmup_steps=1,
+        schedule="wsd",
+        decay_frac=0.20,
+        dtype="float32",
+        log_interval=2,
+        eval_interval=2,
+        eval_batches=2,
+        sample_interval=0,
+        checkpoint_interval=2,
+        keep_last_k=2,
+        save_best=True,
+        seed=11,
+    )
+    res_ext = run_training(cfg, tc_ext, device=device, resume_from=latest_path, quiet=True)
+    assert math.isclose(res_ext["best_val_loss"], 3.5)
+
+    best_ckpt_after = torch.load(best_path, map_location="cpu", weights_only=False)
+    assert best_ckpt_after["step"] == 14
+    assert math.isclose(best_ckpt_after["best_val_loss"], 3.5)
+    # Pre-cooldown pin from step 8 is still untouched after further pruning.
+    assert pin_path.exists()
+    assert sorted(p.name for p in ckpt_dir.glob("ckpt_step_*.pt")) == [
+        "ckpt_step_000012.pt",
+        "ckpt_step_000014.pt",
+    ]
+
+
+def test_training_smoke_on_mps_bf16(tmp_path: Path) -> None:
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available")
+
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir)
+    cfg = _tiny_model_config()
+    tc = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "run_mps"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=6,
+        warmup_steps=1,
+        dtype="bfloat16",
+        log_interval=3,  # exercises back-to-back unsynced MPS steps in a window
+        eval_interval=6,
+        eval_batches=2,
+        checkpoint_interval=6,
+        seed=7,
+    )
+    assert tc.resolved_peak_tflops == 7.53
+
+    res = run_training(cfg, tc, device=torch.device("mps"), quiet=True)
+    m = res["last_metrics"]
+    assert math.isfinite(m["train/loss"]) and math.isfinite(m["val/loss"])
+    assert m["perf/tokens_per_sec"] > 0 and m["perf/mfu_pct"] > 0
+    assert m["memory/mps_allocated_gib"] > 0
+    assert (tmp_path / "run_mps" / "checkpoints" / "latest.pt").exists()
+    assert (tmp_path / "run_mps" / "checkpoints" / "best.pt").exists()
+
+
+def test_keyboard_interrupt_mid_grad_accum_saves_exact_resumable_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl-C mid-accumulation rolls back stream pointer and resumes bit-for-bit."""
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir)
+    cfg = _tiny_model_config()
+    device = torch.device("cpu")
+
+    tc_base = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "base"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=4,
+        warmup_steps=1,
+        dtype="float32",
+        log_interval=2,
+        eval_interval=0,
+        sample_interval=0,
+        checkpoint_interval=0,
+        seed=55,
+    )
+    res_base = run_training(cfg, tc_base, device=device, quiet=True)
+
+    orig_next_batch = DeterministicBatchStream.next_batch
+    call_count = 0
+
+    def interrupting_next_batch(self: DeterministicBatchStream):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 5:
+            _ = orig_next_batch(self)
+            raise KeyboardInterrupt
+        return orig_next_batch(self)
+
+    tc_int = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "interrupted"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=4,
+        warmup_steps=1,
+        dtype="float32",
+        log_interval=2,
+        eval_interval=0,
+        sample_interval=0,
+        checkpoint_interval=100,
+        seed=55,
+    )
+    monkeypatch.setattr(DeterministicBatchStream, "next_batch", interrupting_next_batch)
+    res_int = run_training(cfg, tc_int, device=device, quiet=True)
+    monkeypatch.setattr(DeterministicBatchStream, "next_batch", orig_next_batch)
+
+    assert res_int["interrupted"] is True
+    assert res_int["final_step"] == 2
+    latest_ckpt = tmp_path / "interrupted" / "checkpoints" / "latest.pt"
+    assert latest_ckpt.exists()
+
+    res_resumed = run_training(cfg, tc_int, device=device, resume_from=latest_ckpt, quiet=True)
+    assert res_resumed["interrupted"] is False
+    assert res_resumed["final_step"] == 4
+    assert res_resumed["tokens_seen"] == res_base["tokens_seen"]
+    for p1, p2 in zip(res_base["model"].parameters(), res_resumed["model"].parameters()):
+        assert torch.allclose(p1, p2, atol=1e-6)
