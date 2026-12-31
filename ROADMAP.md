@@ -105,7 +105,7 @@ Turn our verified model into a fast, rock-solid training engine tailored to 48 G
     - **`bmo_flagship` (`73.2M, T=1024`):** `B=8` → **`6,835 tok/s` (`51.3% MFU`)**, `1.09 GiB` alloc / `10.86 GiB` driver.
   - **MPS Feature Probes (PyTorch 2.16):** `AdamW(fused=True)` is **supported**; **`torch.compile()` is supported and boosts `bmo_nano B=16, T=512` to `27,982 tok/s` (`63.1% MFU`, `+26.6%` speedup!)**.
 
-**Exit Gate:** Stable, resumable training loop (`72/72` tests passing) + documented MPS profiling report (tok/s, peak memory GB, optimal dtype & batch config). ✅
+**Exit Gate:** Stable, resumable training loop (`74/74` tests passing) + documented MPS profiling report (tok/s, peak memory GB, optimal dtype & batch config). ✅
 
 ---
 

@@ -17,6 +17,7 @@ from bmo_llm.tokenizer import train_bpe_tokenizer
 from bmo_llm.train import (
     DeterministicBatchStream,
     TrainConfig,
+    load_checkpoint,
     loss_to_bpb,
     run_training,
     train_step,
@@ -410,3 +411,142 @@ def test_keyboard_interrupt_mid_grad_accum_saves_exact_resumable_checkpoint(
     assert res_resumed["tokens_seen"] == res_base["tokens_seen"]
     for p1, p2 in zip(res_base["model"].parameters(), res_resumed["model"].parameters()):
         assert torch.allclose(p1, p2, atol=1e-6)
+
+
+def test_grad_clip_zero_disables_clipping_and_negative_raises(tmp_path: Path) -> None:
+    """grad_clip < 0 raises; grad_clip == 0 leaves gradients unclipped instead of zeroing them."""
+    with pytest.raises(ValueError, match="grad_clip must be >= 0"):
+        TrainConfig(data_dir="d", run_dir="r", grad_clip=-0.1)
+
+    _make_synthetic_dataset(tmp_path / "data")
+    cfg = _tiny_model_config()
+    ds = TokenShardDataset.from_dir(tmp_path / "data", "train", seq_len=16)
+    device = torch.device("cpu")
+
+    torch.manual_seed(7)
+    m_unclipped = BMOLM(cfg).to(device)
+    m_huge_clip = BMOLM(cfg).to(device)
+    m_huge_clip.load_state_dict(m_unclipped.state_dict())
+    init_weights = [p.detach().clone() for p in m_unclipped.parameters()]
+
+    # Use weight_decay=0.0 so only true gradient updates can move parameters.
+    opt_unclipped = build_adamw(m_unclipped, lr=1e-3, weight_decay=0.0)
+    opt_huge_clip = build_adamw(m_huge_clip, lr=1e-3, weight_decay=0.0)
+
+    s_unclipped = DeterministicBatchStream(ds, batch_size=4, seed=3)
+    s_huge_clip = DeterministicBatchStream(ds, batch_size=4, seed=3)
+
+    tc_zero = TrainConfig(
+        data_dir=str(tmp_path / "data"),
+        run_dir=str(tmp_path / "r0"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        grad_clip=0.0,
+        dtype="float32",
+    )
+    tc_huge = TrainConfig(
+        data_dir=str(tmp_path / "data"),
+        run_dir=str(tmp_path / "rh"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        grad_clip=1e9,
+        dtype="float32",
+    )
+
+    out_zero = train_step(
+        m_unclipped, opt_unclipped, s_unclipped, train_config=tc_zero, lr=1e-3, device=device
+    )
+    out_huge = train_step(
+        m_huge_clip, opt_huge_clip, s_huge_clip, train_config=tc_huge, lr=1e-3, device=device
+    )
+
+    assert out_zero["grad_norm"].ndim == 0 and out_zero["grad_norm"].item() > 0.0
+    assert math.isclose(out_zero["grad_norm"].item(), out_huge["grad_norm"].item(), rel_tol=1e-6)
+    for p_init, p_zero, p_huge in zip(
+        init_weights, m_unclipped.parameters(), m_huge_clip.parameters()
+    ):
+        assert not torch.equal(p_zero, p_init), "Parameters froze when grad_clip=0.0!"
+        assert torch.allclose(p_zero, p_huge, atol=1e-6)
+
+
+def test_mps_bf16_checkpoint_resume_and_optimizer_step_device(tmp_path: Path) -> None:
+    """Resuming on MPS restores CPU ByteTensor RNG states and keeps AdamW step counters on CPU."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available")
+
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir)
+    cfg = _tiny_model_config()
+    device = torch.device("mps")
+    tok = train_bpe_tokenizer(
+        ["Once upon a time BMO played a game."] * 20, vocab_size=256, show_progress=False
+    )
+
+    tc_full = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "mps_full"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=4,
+        warmup_steps=1,
+        z_loss_weight=1e-4,
+        dtype="bfloat16",
+        log_interval=1,
+        eval_interval=2,
+        eval_batches=2,
+        sample_interval=2,
+        sample_prompt="Once",
+        sample_max_new_tokens=6,
+        sample_temperature=0.8,
+        checkpoint_interval=2,
+        seed=42,
+    )
+    res_full = run_training(cfg, tc_full, device=device, tokenizer=tok, quiet=True)
+
+    ckpt_step2 = tmp_path / "mps_full" / "checkpoints" / "ckpt_step_000002.pt"
+    ds = TokenShardDataset.from_dir(data_dir, "train", seq_len=16)
+    probe_model = BMOLM(cfg).to(device)
+    probe_opt = build_adamw(probe_model, lr=tc_full.max_lr)
+    probe_stream = DeterministicBatchStream(ds, batch_size=4, seed=42)
+    load_checkpoint(
+        ckpt_step2, model=probe_model, optimizer=probe_opt, stream=probe_stream, device=device
+    )
+    for st in probe_opt.state.values():
+        assert st["exp_avg"].device.type == "mps"
+        assert st["step"].device.type == "cpu"
+
+    tc_resumed = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "mps_resumed"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=4,
+        warmup_steps=1,
+        z_loss_weight=1e-4,
+        dtype="bfloat16",
+        log_interval=1,
+        eval_interval=2,
+        eval_batches=2,
+        sample_interval=2,
+        sample_prompt="Once",
+        sample_max_new_tokens=6,
+        sample_temperature=0.8,
+        checkpoint_interval=4,
+        seed=42,
+    )
+    res_resumed = run_training(
+        cfg, tc_resumed, device=device, tokenizer=tok, resume_from=ckpt_step2, quiet=True
+    )
+
+    assert math.isclose(
+        res_full["last_metrics"]["train/loss"],
+        res_resumed["last_metrics"]["train/loss"],
+        rel_tol=1e-5,
+        abs_tol=1e-5,
+    )
+    for p1, p2 in zip(res_full["model"].parameters(), res_resumed["model"].parameters()):
+        assert torch.allclose(p1, p2, atol=1e-5)

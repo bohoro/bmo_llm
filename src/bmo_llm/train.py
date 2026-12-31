@@ -70,6 +70,8 @@ class TrainConfig:
             raise ValueError("micro_batch_size and grad_accum_steps must be >= 1.")
         if self.max_steps < 1 or self.seq_len < 1:
             raise ValueError("max_steps and seq_len must be >= 1.")
+        if self.grad_clip < 0.0:
+            raise ValueError(f"grad_clip must be >= 0, got {self.grad_clip}")
         if self.z_loss_weight < 0.0:
             raise ValueError(f"z_loss_weight must be >= 0, got {self.z_loss_weight}")
         if self.keep_last_k < 0:
@@ -343,7 +345,7 @@ def load_checkpoint(
     device: torch.device,
 ) -> tuple[int, int, float]:
     """Load checkpoint in-place and return `(next_step, tokens_seen, best_val_loss)`."""
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
     model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
     stream.load_state_dict(ckpt["data_stream"])
@@ -394,9 +396,13 @@ def train_step(
         (loss / accum).backward()
         ce_loss_acc = ce_loss_acc + ce_loss.detach().float()
 
-    pre_clip_grad_norm = torch.nn.utils.clip_grad_norm_(
-        model.parameters(), train_config.grad_clip
-    )
+    if train_config.grad_clip > 0.0:
+        pre_clip_grad_norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), train_config.grad_clip
+        )
+    else:
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        pre_clip_grad_norm = torch.nn.utils.get_total_norm(grads)
     optimizer.step()
 
     out: dict[str, torch.Tensor] = {

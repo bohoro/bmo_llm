@@ -17,7 +17,7 @@ The V1 goal is to pretrain the strongest modern LLM we can using the compute and
 | **4** | Evaluation suite (BPB, HellaSwag/PIQA/LAMBADA/ARC-Easy), `TinyStories` ablations, `FineWeb-Edu` hero run | 🔜 Next |
 | **V2+** | Mid-training (long context & curated data), Post-training (chat SFT / DPO), optional CUDA scaling | Planned |
 
-All **72 unit & integration tests** currently pass across CPU and MPS (`pytest`).
+All **74 unit & integration tests** currently pass across CPU and MPS (`pytest`).
 
 ---
 
@@ -94,7 +94,7 @@ bmo_llm/
 │   ├── prepare_data.py       # Phase 1C: Tokenize TinyStories / FineWeb-Edu -> uint16 .bin
 │   ├── profile_mps.py        # Phase 3: Precision, micro-batch, memory & torch.compile sweep
 │   └── train.py              # Phase 3: Pretraining CLI entrypoint
-└── tests/                    # 72 pytest unit & integration tests (CPU + MPS)
+└── tests/                    # 74 pytest unit & integration tests (CPU + MPS)
 ```
 
 ---
@@ -116,7 +116,7 @@ uv sync
 ```bash
 .venv/bin/pytest -v
 ```
-Verifies all 72 tests across BPE, `bmo_32k` tokenizer, memory-mapped shards, exact parameter counts, strict causality, RoPE relative-position invariance, manual vs. SDPA parity, KV-cache equivalence, 1-batch MPS BF16 overfit, gradient accumulation, atomic checkpoints, rolling retention (`keep_last_k`), WSD pre-cooldown pinning, `best.pt` persistence, and O(1) deterministic resume (including mid-step `Ctrl-C` rollback).
+Verifies all 74 tests across BPE, `bmo_32k` tokenizer, memory-mapped shards, exact parameter counts, strict causality, RoPE relative-position invariance, manual vs. SDPA parity, KV-cache equivalence, 1-batch MPS BF16 overfit, gradient accumulation, atomic checkpoints, rolling retention (`keep_last_k`), WSD pre-cooldown pinning, `best.pt` persistence, and O(1) deterministic resume (including mid-step `Ctrl-C` rollback).
 
 ### 3. Reproduce the Phase 0 Hardware Baseline
 ```bash
