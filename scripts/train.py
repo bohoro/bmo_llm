@@ -46,11 +46,13 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--schedule", choices=["wsd", "cosine"], default="wsd")
     parser.add_argument("--decay-frac", type=float, default=0.15)
+    parser.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
     parser.add_argument("--weight-decay", type=float, default=0.1)
     parser.add_argument("--no-decay-embeddings", action="store_true")
     parser.add_argument("--z-loss-weight", type=float, default=0.0)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--dtype", choices=["bfloat16", "float32"], default="bfloat16")
+    parser.add_argument("--compile", action="store_true", help="Use torch.compile() for training/eval.")
     parser.add_argument("--log-interval", type=int, default=10)
     parser.add_argument("--eval-interval", type=int, default=200)
     parser.add_argument("--eval-batches", type=int, default=20)
@@ -87,11 +89,13 @@ def main() -> None:
         warmup_steps=args.warmup_steps,
         schedule=args.schedule,
         decay_frac=args.decay_frac,
+        optimizer_name=args.optimizer,
         weight_decay=args.weight_decay,
         decay_embeddings=not args.no_decay_embeddings,
         z_loss_weight=args.z_loss_weight,
         grad_clip=args.grad_clip,
         dtype=args.dtype,
+        compile_model=args.compile,
         log_interval=args.log_interval,
         eval_interval=args.eval_interval,
         eval_batches=args.eval_batches,
@@ -110,7 +114,8 @@ def main() -> None:
     tok = Tokenizer.from_file(args.tokenizer) if args.tokenizer.exists() else None
     print(
         f"Starting bmo_llm ({args.preset}, {model_cfg.total_params():,} params) on {device} | "
-        f"dtype={train_cfg.dtype} | tokens/step={train_cfg.tokens_per_step:,} | "
+        f"opt={train_cfg.optimizer_name} | dtype={train_cfg.dtype} | "
+        f"compile={train_cfg.compile_model} | tokens/step={train_cfg.tokens_per_step:,} | "
         f"schedule={train_cfg.schedule} | run_dir={train_cfg.run_dir}"
     )
 

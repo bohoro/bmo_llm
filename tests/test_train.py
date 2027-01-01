@@ -550,3 +550,40 @@ def test_mps_bf16_checkpoint_resume_and_optimizer_step_device(tmp_path: Path) ->
     )
     for p1, p2 in zip(res_full["model"].parameters(), res_resumed["model"].parameters()):
         assert torch.allclose(p1, p2, atol=1e-5)
+
+
+def test_compile_model_saves_clean_unprefixed_checkpoint_on_mps(tmp_path: Path) -> None:
+    """compile_model=True trains through torch.compile while saving unwrapped state_dict keys."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available")
+
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir)
+    cfg = _tiny_model_config()
+    tc = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "run_compiled"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        max_steps=3,
+        warmup_steps=1,
+        dtype="bfloat16",
+        compile_model=True,
+        log_interval=3,
+        eval_interval=3,
+        eval_batches=2,
+        sample_interval=0,
+        checkpoint_interval=3,
+        seed=13,
+    )
+    res = run_training(cfg, tc, device=torch.device("mps"), quiet=True)
+    assert math.isfinite(res["last_metrics"]["train/loss"])
+
+    ckpt = torch.load(
+        tmp_path / "run_compiled" / "checkpoints" / "latest.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert all(not k.startswith("_orig_mod.") for k in ckpt["model"].keys())
+    assert "tok_emb.weight" in ckpt["model"]

@@ -7,7 +7,13 @@ import torch
 
 from bmo_llm.config import ModelConfig
 from bmo_llm.model import BMOLM
-from bmo_llm.optim import build_adamw, get_lr, set_optimizer_lr
+from bmo_llm.optim import (
+    build_adamw,
+    build_muon_adamw,
+    get_lr,
+    set_optimizer_lr,
+    zeropower_via_newtonschulz5,
+)
 
 
 def test_build_adamw_splits_2d_decay_and_1d_no_decay() -> None:
@@ -156,3 +162,83 @@ def test_invalid_schedule_args_raise() -> None:
         get_lr(0, max_steps=10, max_lr=1e-3, warmup_steps=10)
     with pytest.raises(ValueError):
         get_lr(0, max_steps=10, max_lr=1e-3, schedule="linear")  # type: ignore[arg-type]
+
+
+def test_newton_schulz_produces_near_orthogonal_matrix() -> None:
+    torch.manual_seed(0)
+    # Test both tall (64x32) and wide (32x64) rectangular matrices.
+    for shape in [(32, 64), (64, 32)]:
+        g = torch.randn(*shape)
+        orth = zeropower_via_newtonschulz5(g, steps=5)
+        assert orth.shape == shape
+        gram = orth @ orth.T if shape[0] <= shape[1] else orth.T @ orth
+        # Jordan's quintic 5-step Newton-Schulz trades exact 1.0 fixed-point (~0.86)
+        # for steep slope near 0: off-diagonals collapse near 0 and singular values
+        # compress tightly around ~0.85 (far tighter than raw Gaussian matrices).
+        off_diag = gram - torch.diag(torch.diag(gram))
+        assert off_diag.abs().max() < 0.15
+        svs = torch.linalg.svdvals(orth)
+        assert svs.min().item() > 0.6 and svs.max().item() < 1.25
+        assert (svs.max() / svs.min()).item() < 1.8
+
+
+def test_build_muon_adamw_partitioning_and_state_dict_roundtrip() -> None:
+    cfg = ModelConfig(
+        vocab_size=256,
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=128,
+        max_seq_len=32,
+        tie_weights=False,
+        qk_norm=True,
+    )
+    model = BMOLM(cfg)
+    opt = build_muon_adamw(model, lr=1e-3, weight_decay=0.1)
+
+    muon_g, adamw_decay_g, adamw_no_decay_g = opt.param_groups
+    assert muon_g["kind"] == "muon"
+    assert adamw_decay_g["kind"] == "adamw"
+    assert adamw_no_decay_g["kind"] == "adamw"
+
+    # Embeddings and untied lm_head must NOT be in Muon.
+    muon_ids = {id(p) for p in muon_g["params"]}
+    assert id(model.tok_emb.weight) not in muon_ids
+    assert id(model.lm_head.weight) not in muon_ids
+    assert all(p.ndim == 2 for p in muon_g["params"])
+
+    # Exact total parameter accounting.
+    total_opt_params = sum(p.numel() for g in opt.param_groups for p in g["params"])
+    assert total_opt_params == model.num_parameters()
+
+    # Overfit 1 batch on MPS (or CPU) with MuonAdamW + verify state_dict roundtrip.
+    use_mps = torch.backends.mps.is_available()
+    device = torch.device("mps" if use_mps else "cpu")
+    torch.manual_seed(42)
+    m = BMOLM(cfg).to(device)
+    opt_m = build_muon_adamw(m, lr=2e-3, weight_decay=0.0)
+    raw = torch.randint(0, cfg.vocab_size, (4, 17), device=device)
+    x, y = raw[:, :-1], raw[:, 1:]
+
+    init_loss = None
+    final_loss = float("inf")
+    for _ in range(80):
+        opt_m.zero_grad(set_to_none=True)
+        with torch.autocast(device_type="mps", dtype=torch.bfloat16, enabled=use_mps):
+            _, loss, _ = m(x, targets=y)
+        assert loss is not None
+        if init_loss is None:
+            init_loss = loss.item()
+        final_loss = loss.item()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+        opt_m.step()
+
+    assert init_loss is not None and final_loss < 0.2, f"Muon failed to overfit: {final_loss:.4f}"
+
+    # Verify state_dict roundtrip works cleanly into a fresh MuonAdamW instance.
+    sd = opt_m.state_dict()
+    opt_reloaded = build_muon_adamw(m, lr=2e-3, weight_decay=0.0)
+    opt_reloaded.load_state_dict(sd)
+    assert len(opt_reloaded.state) == len(opt_m.state)

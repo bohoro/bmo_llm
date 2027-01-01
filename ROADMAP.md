@@ -123,10 +123,13 @@ Build a lightweight, reusable eval runner before kicking off long runs:
   - **LAMBADA** (`EleutherAI/lambada_openai`, long-range word exact-match + perplexity)
   - **ARC-Easy** (`allenai/ai2_arc`, grade-school science, 25% random)
 
-### 4B. Stage 1 — `TinyStories` End-to-End Run (Nano: ~15M–30M)
-- [ ] Run a fast 15–60 min training run on `TinyStories` to validate the full loop end-to-end.
-- [ ] Inspect loss curves, grad norms, throughput, and generated stories.
-- [ ] Run 2–3 targeted **ablation / tuning experiments** (e.g., learning rate sweep, **AdamW vs. Muon** — Newton-Schulz orthogonalized momentum on 2D hidden weights + AdamW on embeddings/head/norms, **Cosine vs. WSD** cooldown, weight tying vs. untied, or QK-Norm), comparing curves side-by-side in **TensorBoard** to lock in our best recipe before spending flagship compute.
+### 4B. Stage 1 — `TinyStories` End-to-End Run (Nano: ~15M–30M) ✅
+- [x] Run a fast 15–60 min training run on `TinyStories` to validate the full loop end-to-end (`runs/ts_nano_baseline`: 2,000 steps / 32.8M tokens in **19m16s**, **29,326 tok/s**, **66.2% MFU**, `val_bpb=0.6439` on 410K val tokens / `ppl=6.65`).
+- [x] Inspect loss curves, grad norms, throughput, and generated stories (smooth `gnorm 8.48 → 0.39`, sharp WSD cooldown drop, coherent multi-paragraph stories logged in [EXPERIMENTS.md](file:///Users/bohoro/Documents/github/bmo_llm/EXPERIMENTS.md)).
+- [x] Ran all 3 targeted ablations at identical compute (`5.57e+15` FLOPs) and compared in TensorBoard + [EXPERIMENTS.md](file:///Users/bohoro/Documents/github/bmo_llm/EXPERIMENTS.md):
+  - **QK-Norm + 2× LR (`2e-3`):** `-0.0134 BPB` (`0.6439 → 0.6305`, `ppl 6.40`), smoother `gnorm`.
+  - **WSD vs. Cosine:** WSD beat Cosine by `-0.0056 BPB` (`0.6305` vs `0.6361`) while pinning pre-cooldown checkpoints.
+  - **Muon (`MuonAdamW`) vs. AdamW:** Landslide `-0.0263 BPB` win (`0.6305 → 0.6042`, **`ppl 5.92`** — **`-0.0397 BPB` total over baseline!**) for only +2.9% wall-clock overhead and 12.5% less static memory (`0.35 GiB`). **Locked in `--qk-norm --optimizer muon --schedule wsd --compile` for Stage 2!**
 
 ### 4C. Stage 2 — `FineWeb-Edu` 3-Rung Scaling Ladder & Flagship Run
 - [ ] Prepare tokenized `FineWeb-Edu` shards sized to our calibrated token budget (~1.5B–2B tokens; strict document-level val carve-out).

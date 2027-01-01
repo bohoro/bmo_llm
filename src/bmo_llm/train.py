@@ -22,7 +22,14 @@ from torch.utils.tensorboard import SummaryWriter
 from bmo_llm.config import ModelConfig
 from bmo_llm.data import TokenShardDataset, load_dataset_meta
 from bmo_llm.model import BMOLM
-from bmo_llm.optim import ScheduleName, build_adamw, get_lr, set_optimizer_lr, wsd_decay_start
+from bmo_llm.optim import (
+    OptimizerName,
+    ScheduleName,
+    build_optimizer,
+    get_lr,
+    set_optimizer_lr,
+    wsd_decay_start,
+)
 from bmo_llm.tokenizer import Tokenizer
 
 BYTES_PER_GIB = 1024**3
@@ -47,6 +54,7 @@ class TrainConfig:
     warmup_steps: int = 100
     schedule: ScheduleName = "wsd"
     decay_frac: float = 0.15
+    optimizer_name: OptimizerName = "adamw"
     weight_decay: float = 0.1
     betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
@@ -54,6 +62,7 @@ class TrainConfig:
     z_loss_weight: float = 0.0
     decay_embeddings: bool = True
     dtype: Literal["bfloat16", "float32"] = "bfloat16"
+    compile_model: bool = False
     peak_tflops: float | None = None
     log_interval: int = 10
     eval_interval: int = 200
@@ -217,7 +226,7 @@ class DeterministicBatchStream:
 
 @torch.no_grad()
 def evaluate(
-    model: BMOLM,
+    model: torch.nn.Module,
     val_dataset: TokenShardDataset,
     *,
     batch_size: int,
@@ -408,7 +417,7 @@ def load_checkpoint(
 
 
 def train_step(
-    model: BMOLM,
+    model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     stream: DeterministicBatchStream,
     *,
@@ -495,9 +504,10 @@ def run_training(
     val_ds = TokenShardDataset.from_dir(train_config.data_dir, "val", train_config.seq_len)
 
     seed_everything(train_config.seed, device)
-    model = BMOLM(model_config).to(device)
-    optimizer = build_adamw(
-        model,
+    raw_model = BMOLM(model_config).to(device)
+    optimizer = build_optimizer(
+        raw_model,
+        optimizer_name=train_config.optimizer_name,
         lr=train_config.max_lr,
         weight_decay=train_config.weight_decay,
         betas=train_config.betas,
@@ -515,8 +525,14 @@ def run_training(
     best_val_loss = float("inf")
     if resume_from is not None:
         start_step, tokens_seen, best_val_loss = load_checkpoint(
-            resume_from, model=model, optimizer=optimizer, stream=stream, device=device
+            resume_from, model=raw_model, optimizer=optimizer, stream=stream, device=device
         )
+
+    # Keep `raw_model` unwrapped for clean prefix-free checkpoints and dynamic KV-cache
+    # generation, while running fixed-shape training/eval through `exec_model`.
+    exec_model: torch.nn.Module = (
+        torch.compile(raw_model) if train_config.compile_model else raw_model
+    )  # type: ignore[assignment]
 
     pre_cooldown_step: int | None = None
     if train_config.schedule == "wsd":
@@ -526,12 +542,12 @@ def run_training(
         if 0 < ds_step < train_config.max_steps:
             pre_cooldown_step = ds_step
 
-    flops_per_tok = model.config.flops_per_token(seq_len=train_config.seq_len)
+    flops_per_tok = raw_model.config.flops_per_token(seq_len=train_config.seq_len)
     _write_run_meta(
         run_dir,
         model_config=model_config,
         train_config=train_config,
-        total_params=model.num_parameters(),
+        total_params=raw_model.num_parameters(),
         flops_per_token=flops_per_tok,
         device=device,
     )
@@ -566,7 +582,7 @@ def run_training(
         primary = targets[0]
         save_checkpoint(
             primary,
-            model=model,
+            model=raw_model,
             optimizer=optimizer,
             stream=stream,
             step=step_num,
@@ -584,7 +600,7 @@ def run_training(
         if save_periodic:
             _prune_step_checkpoints(ckpt_dir, train_config.keep_last_k)
 
-    model.train()
+    raw_model.train()
     window_steps = 0
     window_elapsed_s = 0.0
     sync_device(device)
@@ -603,7 +619,7 @@ def run_training(
             )
 
             step_tensors = train_step(
-                model,
+                exec_model,
                 optimizer,
                 stream,
                 train_config=train_config,
@@ -691,7 +707,7 @@ def run_training(
             improved_best = False
             if should_eval:
                 val_loss = evaluate(
-                    model,
+                    exec_model,
                     val_ds,
                     batch_size=train_config.micro_batch_size,
                     max_batches=train_config.eval_batches,
@@ -707,7 +723,7 @@ def run_training(
 
             if should_sample and tokenizer is not None:
                 sample_text = generate_sample_isolated(
-                    model,
+                    raw_model,
                     tokenizer,
                     prompt=train_config.sample_prompt,
                     max_new_tokens=train_config.sample_max_new_tokens,
@@ -779,5 +795,5 @@ def run_training(
         "best_val_loss": best_val_loss,
         "interrupted": interrupted,
         "last_metrics": last_metrics,
-        "model": model,
+        "model": raw_model,
     }
