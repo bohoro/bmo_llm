@@ -26,7 +26,7 @@ from bmo_llm.train import TrainConfig, run_training
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pretrain bmo_llm on MPS or CPU.")
-    parser.add_argument("--preset", choices=["nano", "flagship"], default="nano")
+    parser.add_argument("--preset", choices=["micro", "nano", "flagship"], default="nano")
     parser.add_argument("--data-dir", type=str, default="data/tinystories")
     parser.add_argument("--tokenizer", type=Path, default=Path("data/tokenizer/bmo_32k.json"))
     parser.add_argument("--run-dir", type=str, default="runs/bmo_nano")
@@ -62,7 +62,12 @@ def main() -> None:
     parser.add_argument("--device", choices=["auto", "mps", "cpu"], default="auto")
     args = parser.parse_args()
 
-    base_cfg = ModelConfig.bmo_nano() if args.preset == "nano" else ModelConfig.bmo_flagship()
+    preset_map = {
+        "micro": ModelConfig.bmo_micro,
+        "nano": ModelConfig.bmo_nano,
+        "flagship": ModelConfig.bmo_flagship,
+    }
+    base_cfg = preset_map[args.preset]()
     model_cfg = replace(
         base_cfg,
         qk_norm=args.qk_norm,

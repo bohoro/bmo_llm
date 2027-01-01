@@ -7,9 +7,11 @@ import math
 import os
 import random
 import shutil
+import subprocess
 import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -306,6 +308,57 @@ def _prune_step_checkpoints(ckpt_dir: Path, keep_last_k: int) -> None:
         old_path.unlink(missing_ok=True)
 
 
+def _current_git_commit() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
+
+
+def _write_run_meta(
+    run_dir: Path,
+    *,
+    model_config: ModelConfig,
+    train_config: TrainConfig,
+    total_params: int,
+    flops_per_token: int,
+    device: torch.device,
+) -> None:
+    """Write self-describing `run_meta.json` atomically (preserving `started_at` on resume)."""
+    meta_path = run_dir / "run_meta.json"
+    now = datetime.now(timezone.utc).isoformat()
+    started_at = now
+    if meta_path.exists():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+            started_at = str(existing.get("started_at", now))
+        except Exception:
+            pass
+
+    payload = {
+        "run_name": run_dir.name,
+        "started_at": started_at,
+        "updated_at": now,
+        "git_commit": _current_git_commit(),
+        "device": str(device),
+        "total_params": total_params,
+        "flops_per_token": flops_per_token,
+        "planned_tokens": train_config.max_steps * train_config.tokens_per_step,
+        "planned_total_flops": flops_per_token * train_config.max_steps * train_config.tokens_per_step,
+        "model_config": asdict(model_config),
+        "train_config": asdict(train_config),
+    }
+    tmp_path = meta_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
 def save_checkpoint(
     path: Path,
     *,
@@ -474,6 +527,14 @@ def run_training(
             pre_cooldown_step = ds_step
 
     flops_per_tok = model.config.flops_per_token(seq_len=train_config.seq_len)
+    _write_run_meta(
+        run_dir,
+        model_config=model_config,
+        train_config=train_config,
+        total_params=model.num_parameters(),
+        flops_per_token=flops_per_tok,
+        device=device,
+    )
     writer = SummaryWriter(log_dir=str(run_dir / "tb"))
     metrics_path = run_dir / "metrics.jsonl"
     last_metrics: dict[str, Any] = {}

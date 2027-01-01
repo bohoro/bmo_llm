@@ -116,6 +116,19 @@ class ModelConfig:
         return self.total_params() * bytes_per_param / BYTES_PER_GIB
 
     @classmethod
+    def bmo_micro(cls) -> ModelConfig:
+        """~11.6M Rung-1 preset for fast scaling-ladder runs (~1-1.5 hrs on M4 Pro)."""
+        return cls(
+            vocab_size=32_768,
+            d_model=256,
+            n_layers=6,
+            n_heads=4,
+            n_kv_heads=2,
+            d_ff=640,
+            max_seq_len=512,
+        )
+
+    @classmethod
     def bmo_nano(cls) -> ModelConfig:
         """~25.2M preset for fast 15-60 min TinyStories runs & ablations."""
         return cls(

@@ -6,6 +6,12 @@ from bmo_llm.config import ModelConfig
 
 
 def test_presets_param_counts_and_properties() -> None:
+    micro = ModelConfig.bmo_micro()
+    assert micro.head_dim == 64
+    assert micro.kv_dim == 128
+    assert micro.kv_group_size == 2
+    assert 11_000_000 < micro.total_params() < 13_000_000
+
     nano = ModelConfig.bmo_nano()
     assert nano.head_dim == 64
     assert nano.kv_dim == 128

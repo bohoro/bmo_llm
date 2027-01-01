@@ -113,27 +113,27 @@ Turn our verified model into a fast, rock-solid training engine tailored to 48 G
 
 Execute our two-stage pretraining plan (`TinyStories` → `FineWeb-Edu`) with disciplined, stage-appropriate evaluations.
 
-### 4A. Evaluation Harness
+### 4A. Evaluation Harness ✅
 Build a lightweight, reusable eval runner before kicking off long runs:
-- [ ] **Validation Loss & Bits-Per-Byte (BPB):** Tokenizer-independent measure of compression quality on held-out `TinyStories` and `FineWeb-Edu` validation sets.
-- [ ] **Fixed Qualitative Prompt Suite:** A curated set of prompts evaluated at regular checkpoints so we can watch fluency and knowledge emerge over training.
-- [ ] **Downstream Zero-Shot / Log-Likelihood Benchmarks (for FineWeb-Edu scale):** Clean, minimal log-likelihood evaluators for small-model-appropriate benchmarks where 50M–150M models show clear signal above random chance:
-  - **HellaSwag** (commonsense completion)
-  - **PIQA** (physical commonsense)
-  - **LAMBADA** (long-range word prediction)
-  - **ARC-Easy** (grade-school science)
-  - *(Optional)* **Winogrande** / **BLiMP** (grammar)
+- [x] **Validation Loss & Bits-Per-Byte (BPB):** Tokenizer-independent compression quality on held-out `TinyStories` and `FineWeb-Edu` validation shards (`evaluate_val_bpb` in [src/bmo_llm/eval.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/eval.py)).
+- [x] **Fixed Qualitative Prompt Suite:** Curated `tinystories` and `general` prompt suites (`PROMPT_SUITES`) with isolated RNG + KV-cache generation.
+- [x] **Downstream Zero-Shot / Log-Likelihood Benchmarks:** Implemented continuation-only byte-normalized log-likelihood evaluators in [src/bmo_llm/eval.py](file:///Users/bohoro/Documents/github/bmo_llm/src/bmo_llm/eval.py) + [scripts/eval.py](file:///Users/bohoro/Documents/github/bmo_llm/scripts/eval.py) (verified offline with `tests/test_eval.py`, `78/78` passing):
+  - **HellaSwag** (`Rowan/hellaswag`, commonsense completion, 25% random)
+  - **PIQA** (`baber/piqa`, physical commonsense, 50% random)
+  - **LAMBADA** (`EleutherAI/lambada_openai`, long-range word exact-match + perplexity)
+  - **ARC-Easy** (`allenai/ai2_arc`, grade-school science, 25% random)
 
 ### 4B. Stage 1 — `TinyStories` End-to-End Run (Nano: ~15M–30M)
 - [ ] Run a fast 15–60 min training run on `TinyStories` to validate the full loop end-to-end.
 - [ ] Inspect loss curves, grad norms, throughput, and generated stories.
 - [ ] Run 2–3 targeted **ablation / tuning experiments** (e.g., learning rate sweep, **AdamW vs. Muon** — Newton-Schulz orthogonalized momentum on 2D hidden weights + AdamW on embeddings/head/norms, **Cosine vs. WSD** cooldown, weight tying vs. untied, or QK-Norm), comparing curves side-by-side in **TensorBoard** to lock in our best recipe before spending flagship compute.
 
-### 4C. Stage 2 — `FineWeb-Edu` Flagship Run (~50M–150M)
-- [ ] Prepare tokenized `FineWeb-Edu` shards sized to our calibrated Chinchilla/over-trained token budget (e.g., 1B–3B+ tokens depending on Phase 0 throughput).
-- [ ] Run a short 30-min pilot at flagship model size to verify stability, LR, and ETA before launching the overnight/weekend run.
-- [ ] Execute the **8–48 hr flagship (hero) pretraining run** with periodic checkpointing, live **TensorBoard** monitoring (loss/BPB, grad norms, tokens/sec, **MFU**, MPS memory, and text samples), and intermediate evals.
-- [ ] Run final evaluation suite, compare checkpoints across training, and write a brief **Post-Mortem / Results Summary** (what worked, bottlenecks hit, ideas for V2).
+### 4C. Stage 2 — `FineWeb-Edu` 3-Rung Scaling Ladder & Flagship Run
+- [ ] Prepare tokenized `FineWeb-Edu` shards sized to our calibrated token budget (~1.5B–2B tokens; strict document-level val carve-out).
+- [ ] **Rung 1 — `bmo_micro` (~11.6M, `d=256, L=6`):** Train ~180M–230M tokens (~1–1.5 hrs on M4 Pro), record val BPB & Phase 4A zero-shot scores.
+- [ ] **Rung 2 — `bmo_nano` (~25.2M, `d=384, L=8`):** Train ~380M–500M tokens (~3.5–5 hrs), verify clean power-law BPB drop and LR scaling before committing weekend compute.
+- [ ] **Rung 3 — `bmo_flagship` (~73.2M, `d=512, L=20`):** Run a short 30-min pilot to confirm stability/ETA, then execute the **30–48 hr flagship (hero) pretraining run** (~1.1B–1.5B tokens) with live **TensorBoard** monitoring (loss/BPB, grad norms, tokens/sec, **MFU**, MPS memory, and text samples) and periodic checkpointing.
+- [ ] Run final evaluation suite across all 3 rungs, plot `log(FLOPs)` vs. val BPB & downstream accuracy, and write a brief **Post-Mortem / Results Summary** (what worked, bottlenecks hit, ideas for V2).
 
 **Exit Gate:** Trained `bmo_llm` flagship checkpoint on `FineWeb-Edu`, reproducible eval table (BPB + downstream scores + generations), and clear takeaways for V2.
 
