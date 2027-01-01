@@ -9,12 +9,15 @@ from __future__ import annotations
 import re
 
 
-def _count_pairs(ids: list[int]) -> dict[tuple[int, int], int]:
+def _count_pairs(
+    ids: list[int],
+    counts: dict[tuple[int, int], int] | None = None,
+) -> dict[tuple[int, int], int]:
     """Count every adjacent (id_a, id_b) pair in `ids`."""
-    counts: dict[tuple[int, int], int] = {}
+    out: dict[tuple[int, int], int] = {} if counts is None else counts
     for pair in zip(ids, ids[1:]):
-        counts[pair] = counts.get(pair, 0) + 1
-    return counts
+        out[pair] = out.get(pair, 0) + 1
+    return out
 
 
 def _merge_pair(ids: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
@@ -63,7 +66,17 @@ class BytePairTokenizer:
             )
 
         num_merges = vocab_size - 256 - len(specials)
-        ids = list(text.encode("utf-8"))
+        if specials:
+            specials_set = set(specials)
+            escaped = [re.escape(k) for k in sorted(specials, key=len, reverse=True)]
+            pattern = "(" + "|".join(escaped) + ")"
+            chunks = [
+                list(part.encode("utf-8"))
+                for part in re.split(pattern, text)
+                if part and part not in specials_set
+            ]
+        else:
+            chunks = [list(text.encode("utf-8"))] if text else []
 
         self.merges = {}
         self.vocab = {i: bytes([i]) for i in range(256)}
@@ -72,16 +85,22 @@ class BytePairTokenizer:
 
         next_id = 256
         for _ in range(num_merges):
-            if len(ids) < 2:
+            counts: dict[tuple[int, int], int] = {}
+            for chunk in chunks:
+                if len(chunk) >= 2:
+                    _count_pairs(chunk, counts)
+            if not counts:
                 break
-            counts = _count_pairs(ids)
             best_pair, best_freq = max(counts.items(), key=lambda kv: kv[1])
             if best_freq < min_pair_freq:
                 break
 
             self.merges[best_pair] = next_id
             self.vocab[next_id] = self.vocab[best_pair[0]] + self.vocab[best_pair[1]]
-            ids = _merge_pair(ids, best_pair, next_id)
+            chunks = [
+                _merge_pair(chunk, best_pair, next_id) if len(chunk) >= 2 else chunk
+                for chunk in chunks
+            ]
             next_id += 1
 
         # Assign special tokens contiguously right after all learned merges.

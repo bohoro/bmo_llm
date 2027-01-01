@@ -2,7 +2,7 @@
 
 An educational large language model co-built from off-the-shelf PyTorch primitives—without pre-built model architectures or high-level training frameworks (`transformers`, `Trainer`, or PyTorch Lightning).
 
-The V1 goal is to pretrain the strongest modern LLM we can using the compute and memory of an **Apple M4 Pro (48 GB Unified Memory, PyTorch MPS backend)**, verifying every component with unit tests, numerical checks, and hardware profiling along the way.
+The V1 goal is to pretrain the strongest modern LLM we can within the compute and memory of an **Apple M4 Pro (48 GB Unified Memory, PyTorch MPS backend)**, verifying every component with unit tests, numerical checks, controlled ablations, and hardware profiling along the way.
 
 ---
 
@@ -11,13 +11,15 @@ The V1 goal is to pretrain the strongest modern LLM we can using the compute and
 | Phase | Milestone | Status |
 | :---: | :--- | :---: |
 | **0** | Environment (`Python 3.12`, `PyTorch 2.16`, `uv`) & M4 Pro MPS hardware baseline | ✅ Complete |
-| **1** | Educational BPE from scratch → foundational `bmo_32k` Rust BPE → `uint16` shard data pipeline | ✅ Complete |
+| **1** | Educational BPE from scratch → foundational `bmo_32k` Rust BPE → `uint16` shard pipeline | ✅ Complete |
 | **2** | Modern Llama/Qwen-style `BMOLM` (RMSNorm, RoPE, GQA, QK-Norm, SwiGLU, KV-cache) | ✅ Complete |
-| **3** | Training loop, WSD/Cosine schedules, O(1) deterministic resume, TensorBoard + MPS profiling | ✅ Complete |
-| **4** | Evaluation suite (BPB, HellaSwag/PIQA/LAMBADA/ARC-Easy), `TinyStories` ablations, `FineWeb-Edu` hero run | 🔜 Next |
+| **3** | Training loop, WSD/Cosine schedules, O(1) deterministic resume, TensorBoard & MPS profiling | ✅ Complete |
+| **4A** | Evaluation harness (BPB, prompt suites, HellaSwag/PIQA/ARC-Easy/LAMBADA) & reporting | ✅ Complete |
+| **4B** | `TinyStories` Nano baseline & controlled ablations (QK-Norm + LR, Cosine vs. WSD, **Muon vs. AdamW**) | ✅ Complete |
+| **4C** | `FineWeb-Edu` 3-rung scaling ladder (`bmo_micro` → `bmo_nano` → `bmo_flagship` hero run) | 🔜 Next |
 | **V2+** | Mid-training (long context & curated data), Post-training (chat SFT / DPO), optional CUDA scaling | Planned |
 
-All **74 unit & integration tests** currently pass across CPU and MPS (`pytest`).
+All **85 unit & integration tests** pass across CPU and MPS (`pytest`).
 
 ---
 
@@ -27,17 +29,20 @@ All **74 unit & integration tests** currently pass across CPU and MPS (`pytest`)
 
 - **Pre-Norm Residual Blocks** using fused `RMSNorm` ([src/bmo_llm/norm.py](src/bmo_llm/norm.py))
 - **Rotary Positional Embeddings (RoPE)** using pure real-valued `cos`/`sin` rotations in `x.dtype` ([src/bmo_llm/rope.py](src/bmo_llm/rope.py))
-- **Grouped-Query Attention (GQA)** with native `F.scaled_dot_product_attention(..., enable_gqa=True)`, optional per-head **QK-Norm**, explicit manual attention reference path, and post-RoPE/pre-expansion **KV-cache** ([src/bmo_llm/attention.py](src/bmo_llm/attention.py))
+- **Grouped-Query Attention (GQA)** with native `F.scaled_dot_product_attention(..., enable_gqa=True)`, optional per-head **QK-Norm**, explicit manual attention reference path, and post-RoPE / pre-expansion **KV-cache** ([src/bmo_llm/attention.py](src/bmo_llm/attention.py))
 - **SwiGLU Feed-Forward Network** (`d_ff ≈ (8/3) d_model`, bias-free) ([src/bmo_llm/ffn.py](src/bmo_llm/ffn.py))
-- **Weight Tying** between `tok_emb` and `lm_head` (toggleable for ablations) and depth-scaled residual output init (`0.02 / sqrt(2 * n_layers)`)
-- **Tokenizer (`bmo_32k`):** Power-of-2 `32,768` Byte-Level BPE (`uint16`-friendly) with Llama-3/GPT-4 digit-aware regex (`\p{N}{1,3}`) and 16 reserved special-token slots (`IDs 0..15`, ready for V2 chat without embedding surgery)
+- **Optimizers & Schedules:** Decoupled `AdamW` and hybrid **`MuonAdamW`** (5-step quintic Newton-Schulz orthogonalized Nesterov momentum with RMS-matched scaling on 2D hidden Transformer weights + AdamW on embeddings/LM head/1D norms), paired with stateless **WSD** (Warmup–Stable–Decay) or **Cosine** LR schedules ([src/bmo_llm/optim.py](src/bmo_llm/optim.py))
+- **Tokenizer (`bmo_32k`):** Power-of-2 `32,768` Byte-Level BPE (`uint16`-friendly) trained on a 1.5 GiB multi-domain mix (`FineWeb-Edu` + `codeparrot-clean` + `TinyStories`) with Llama-3/GPT-4 digit-aware regex (`\p{N}{1,3}`) and 16 reserved special-token slots (`IDs 0..15`, ready for V2 chat without embedding resizing) ([src/bmo_llm/tokenizer.py](src/bmo_llm/tokenizer.py))
 
-Presets calibrated via Chinchilla scaling ($C \approx 6ND$) to our measured M4 Pro throughput:
+Presets calibrated via Chinchilla scaling ($C \approx 6ND$) to our measured M4 Pro throughput (all with `vocab_size=32,768`, `head_dim=64`, `tie_weights=True`):
 
-| Preset | `d_model` | `n_layers` | `H / H_kv` | `d_ff` | `max_seq_len` | Total Params | Layer Share | Static State (16 B/p) |
+| Preset | `d_model` | `n_layers` | `H / H_kv` | `d_ff` | `max_seq_len` | Total Params | Layer Share | Static State (AdamW 16 B/p) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`bmo_nano`** *(iteration & ablations)* | `384` | `8` | `6 / 2` | `1024` | `512` | **25,172,352** | 50% | `0.38 GiB` |
-| **`bmo_flagship`** *(weekend hero run)* | `512` | `20` | `8 / 2` | `1408` | `1024` | **73,159,168** | 77% | `1.09 GiB` |
+| **`bmo_micro`** *(Rung 1 scaling ladder)* | `256` | `6` | `4 / 2` | `640` | `512` | **12,520,704** | 33% | `0.19 GiB` |
+| **`bmo_nano`** *(Rung 2 & ablations)* | `384` | `8` | `6 / 2` | `1024` | `512` | **25,172,352** | 50% | `0.38 GiB` |
+| **`bmo_flagship`** *(Rung 3 weekend hero)* | `512` | `20` | `8 / 2` | `1408` | `1024` | **73,159,168** | 77% | `1.09 GiB` |
+
+*(Enabling `--qk-norm` adds `2 × head_dim` parameters per layer; `MuonAdamW` further lowers static optimizer memory by ~12–25% by storing 1 momentum buffer instead of 2 on hidden 2D weights.)*
 
 ---
 
@@ -69,37 +74,61 @@ All timings measured with strict `torch.mps.synchronize()` on **Apple M4 Pro (48
 
 ---
 
+## Phase 4B Results — `TinyStories` Ablations (`bmo_nano`)
+
+Four matched `2,000`-step runs (`32.8M` tokens, `5.57e+15` FLOPs, `B=16 × accum=2 × T=512`, `--compile`, ~20 min each on M4 Pro) evaluated on the same `409,600`-token held-out `TinyStories` validation slice:
+
+| Run | Configuration | Eval Val BPB (410K tok) | Perplexity | Avg tok/s | MFU | Alloc Mem |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `ts_nano_baseline` | AdamW, `lr=1e-3 → 1e-4`, WSD | `0.6439` | `6.65` | `29,326` | 66.2% | `0.40 GiB` |
+| `ts_nano_qknorm_cosine` | + `--qk-norm`, `lr=2e-3 → 2e-4`, Cosine | `0.6361` | `6.50` | `28,630` | 64.6% | `0.40 GiB` |
+| `ts_nano_qknorm_lr2e3` | + `--qk-norm`, `lr=2e-3 → 2e-4`, WSD | `0.6305` | `6.40` | `28,501` | 64.3% | `0.40 GiB` |
+| **`ts_nano_qknorm_muon`** | **+ `--optimizer muon` (`MuonAdamW`), WSD** | **`0.6042`** *(-0.0397)* | **`5.92`** | `27,464` | 62.0% | **`0.35 GiB`** |
+
+- **Key result:** **`MuonAdamW`** cut `0.0263 BPB` (`-0.48` perplexity) off AdamW at identical FLOPs for only `+2.9%` wall-clock overhead and `12.5%` less static memory, locking in **`--qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile`** for our upcoming `FineWeb-Edu` 3-rung scaling ladder. See [EXPERIMENTS.md](EXPERIMENTS.md) for full notes and sample generations.
+
+![TinyStories Ablations](docs/tinystories_ablations.png)
+
+---
+
 ## Repository Layout
 
 ```text
 bmo_llm/
-├── AGENTS.md                 # Co-building & teaching guidelines
-├── ROADMAP.md                # Living phase-by-phase curriculum & baseline log
-├── pyproject.toml            # Python 3.12 + uv dependency manifest
+├── AGENTS.md                   # Co-building & teaching guidelines
+├── ROADMAP.md                  # Phase-by-phase curriculum, exit gates & baseline log
+├── EXPERIMENTS.md              # Lab notebook: ablations, scaling ladder & takeaways
+├── LICENSE                     # MIT License
+├── pyproject.toml              # Python 3.12 + uv dependency manifest
+├── docs/
+│   └── tinystories_ablations.png
 ├── src/bmo_llm/
-│   ├── bpe.py                # Phase 1A: educational byte-level BPE from scratch
-│   ├── tokenizer.py          # Phase 1B: Rust BPE wrapper + Llama-3 regex + 16 specials
-│   ├── data.py               # Phase 1C: np.memmap uint16 shard dataset & dataloader
-│   ├── config.py             # Phase 2: ModelConfig, exact param & FLOPs/token accounting
-│   ├── norm.py               # Phase 2: Fused RMSNorm
-│   ├── rope.py               # Phase 2: Real-valued RoPE cache & rotation
-│   ├── attention.py          # Phase 2: GQA + optional QK-Norm + KV-cache + manual/SDPA
-│   ├── ffn.py                # Phase 2: SwiGLU FFN
-│   ├── model.py              # Phase 2: TransformerBlock, BMOLM & KV-cached generate()
-│   ├── optim.py              # Phase 3: Decoupled AdamW + stateless Cosine/WSD schedules
-│   └── train.py              # Phase 3: Training loop, O(1) resume, checkpoints, TensorBoard
+│   ├── bpe.py                  # Phase 1A: educational byte-level BPE from scratch
+│   ├── tokenizer.py            # Phase 1B: Rust BPE wrapper + Llama-3 regex + 16 specials
+│   ├── data.py                 # Phase 1C: np.memmap uint16 shard dataset & dataloader
+│   ├── config.py               # Phase 2: ModelConfig (micro/nano/flagship), params & FLOPs/tok
+│   ├── norm.py                 # Phase 2: Fused RMSNorm
+│   ├── rope.py                 # Phase 2: Real-valued RoPE cache & rotation
+│   ├── attention.py            # Phase 2: GQA + optional QK-Norm + KV-cache + manual/SDPA
+│   ├── ffn.py                  # Phase 2: SwiGLU FFN
+│   ├── model.py                # Phase 2: TransformerBlock, BMOLM & KV-cached generate()
+│   ├── optim.py                # Phase 3/4B: AdamW, MuonAdamW (Newton-Schulz) & Cosine/WSD LRs
+│   ├── train.py                # Phase 3: Training loop, windowed MPS timing, O(1) resume & TB
+│   └── eval.py                 # Phase 4A: Val BPB, prompt suites & zero-shot log-likelihood evals
 ├── scripts/
-│   ├── benchmark_mps.py      # Phase 0: M4 MPS matmul & SDPA baseline
-│   ├── train_tokenizer.py    # Phase 1B: Stream 1.5 GiB multi-domain mix -> bmo_32k.json
-│   ├── prepare_data.py       # Phase 1C: Tokenize TinyStories / FineWeb-Edu -> uint16 .bin
-│   ├── profile_mps.py        # Phase 3: Precision, micro-batch, memory & torch.compile sweep
-│   └── train.py              # Phase 3: Pretraining CLI entrypoint
-└── tests/                    # 74 pytest unit & integration tests (CPU + MPS)
+│   ├── benchmark_mps.py        # Phase 0: M4 MPS matmul & SDPA baseline
+│   ├── train_tokenizer.py      # Phase 1B: Stream 1.5 GiB multi-domain mix -> bmo_32k.json
+│   ├── prepare_data.py         # Phase 1C: Tokenize TinyStories / FineWeb-Edu -> uint16 .bin
+│   ├── profile_mps.py          # Phase 3: Precision, micro-batch, memory & torch.compile sweep
+│   ├── train.py                # Phase 3/4: Pretraining CLI with auto-hydrating --resume
+│   ├── eval.py                 # Phase 4A: Checkpoint evaluation CLI (BPB, prompts, benchmarks)
+│   └── report.py               # Phase 4: Markdown comparison tables & matplotlib scaling plots
+└── tests/                      # 85 pytest unit & integration tests (CPU + MPS)
 ```
 
 ---
 
-## Reproducing Everything Through Phase 3
+## Reproducing Everything Through Phase 4B
 
 ### Prerequisites
 - macOS on Apple Silicon (tested on **M4 Pro, 48 GB Unified Memory**; CPU fallback also supported for tests)
@@ -116,7 +145,7 @@ uv sync
 ```bash
 .venv/bin/pytest -v
 ```
-Verifies all 74 tests across BPE, `bmo_32k` tokenizer, memory-mapped shards, exact parameter counts, strict causality, RoPE relative-position invariance, manual vs. SDPA parity, KV-cache equivalence, 1-batch MPS BF16 overfit, gradient accumulation, atomic checkpoints, rolling retention (`keep_last_k`), WSD pre-cooldown pinning, `best.pt` persistence, and O(1) deterministic resume (including mid-step `Ctrl-C` rollback).
+Verifies all **85 tests** across BPE (including special-token training isolation), `bmo_32k` tokenizer, memory-mapped shards, exact parameter counts, strict causality, RoPE relative-position invariance, manual vs. SDPA parity, KV-cache equivalence, `AdamW` & `MuonAdamW`, 1-batch MPS BF16 overfit, gradient accumulation, atomic checkpoints, rolling retention (`keep_last_k`), WSD pre-cooldown pinning, `best.pt` persistence, sample-indexed O(1) resume (across `micro_batch_size`, `seed`, `--compile`, and mid-step `Ctrl-C`), offline evaluation scoring, and scaling-ladder reporting.
 
 ### 3. Reproduce the Phase 0 Hardware Baseline
 ```bash
@@ -141,38 +170,65 @@ Writes `uint16` shards (`449.5M` train tokens, `4.53M` val tokens, `~908 MB` tot
 PYTORCH_ENABLE_MPS_FALLBACK=0 .venv/bin/python scripts/profile_mps.py
 ```
 
-### 7. Launch a Training Run & Watch Live in TensorBoard
-Start a quick `bmo_nano` smoke run on `TinyStories`:
+### 7. Train `bmo_nano` With Our Winning Phase 4B Recipe (~20 min)
 ```bash
 .venv/bin/python scripts/train.py \
   --preset nano \
   --data-dir data/tinystories \
-  --run-dir runs/nano_smoke \
+  --run-dir runs/ts_nano_qknorm_muon \
+  --qk-norm \
+  --optimizer muon \
   --micro-batch-size 16 \
   --grad-accum-steps 2 \
-  --max-steps 500 \
+  --max-steps 2000 \
+  --max-lr 2e-3 \
+  --min-lr 2e-4 \
+  --warmup-steps 100 \
+  --schedule wsd \
+  --decay-frac 0.15 \
+  --compile \
+  --log-interval 20 \
   --eval-interval 100 \
   --sample-interval 100 \
-  --checkpoint-interval 250
+  --checkpoint-interval 400
 ```
 
-In a second terminal, launch **TensorBoard** to watch live loss, split-specific BPB, gradient norms, `tokens/sec`, **MFU (%)**, MPS memory, and generated text samples:
+Watch live loss, split-specific BPB, gradient norms, `tokens/sec`, **MFU (%)**, MPS memory, and generated stories in **TensorBoard**:
 ```bash
 .venv/bin/tensorboard --logdir runs
 ```
 
-To resume seamlessly from any checkpoint (including after pressing `Ctrl-C`, which atomically saves the last clean step):
+Resume cleanly from any checkpoint (`--resume` automatically hydrates saved `ModelConfig` & `TrainConfig`—only pass flags you want to override, such as `--max-steps` or `--no-compile`):
 ```bash
 .venv/bin/python scripts/train.py \
-  --preset nano \
+  --resume runs/ts_nano_qknorm_muon/checkpoints/latest.pt \
+  --max-steps 3000
+```
+
+### 8. Evaluate Checkpoints & Generate Comparison Reports
+```bash
+# Val BPB + story completions (add `--benchmarks hellaswag piqa arc_easy lambada` for FineWeb-Edu runs)
+.venv/bin/python scripts/eval.py \
+  --checkpoint runs/ts_nano_qknorm_muon/checkpoints/best.pt \
   --data-dir data/tinystories \
-  --run-dir runs/nano_smoke \
-  --resume runs/nano_smoke/checkpoints/latest.pt \
-  --max-steps 1000
+  --val-batches 100 \
+  --prompt-suite tinystories \
+  --prompt-max-new-tokens 120 \
+  --prompt-temperature 0.7 \
+  --output-json runs/ts_nano_qknorm_muon/eval_best.json
+
+# Markdown comparison table + 2-panel scaling/ablation PNG chart
+.venv/bin/python scripts/report.py \
+  --runs runs/ts_nano_baseline runs/ts_nano_qknorm_cosine runs/ts_nano_qknorm_lr2e3 runs/ts_nano_qknorm_muon \
+  --plot docs/tinystories_ablations.png
 ```
 
 ---
 
 ## Documentation
 - [ROADMAP.md](ROADMAP.md) — Detailed phase-by-phase plan, exit gates, and recorded benchmarks.
+- [EXPERIMENTS.md](EXPERIMENTS.md) — Controlled ablation results, winning recipe, and scaling-ladder log.
 - [AGENTS.md](AGENTS.md) — Working agreement and teaching/verification guidelines for co-building `bmo_llm`.
+
+## License
+MIT — see [LICENSE](LICENSE).

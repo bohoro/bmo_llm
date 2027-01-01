@@ -170,10 +170,10 @@ def seed_everything(seed: int, device: torch.device) -> None:
 class DeterministicBatchStream:
     """O(1)-resumable deterministic micro-batch stream over `TokenShardDataset`.
 
-    Persists `(epoch, micro_batch_idx)` and builds each epoch's permutation via
-    `torch.randperm(len(dataset), generator=g)` seeded by `seed + epoch`.
-    Resuming slices directly from `micro_batch_idx * batch_size` without
-    repeating or iterating through earlier batches.
+    Persists `(epoch, sample_idx, micro_batch_idx, batch_size, seed, dataset_len)`
+    and builds each epoch's permutation via `torch.randperm(len(dataset), generator=g)`
+    seeded by `seed + epoch`. Resuming slices directly from `sample_idx` without
+    repeating or dropping samples even if `micro_batch_size` or outer `seed` changes.
     """
 
     def __init__(
@@ -185,6 +185,8 @@ class DeterministicBatchStream:
         epoch: int = 0,
         micro_batch_idx: int = 0,
     ) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         self.dataset = dataset
         self.batch_size = batch_size
         self.seed = seed
@@ -195,6 +197,7 @@ class DeterministicBatchStream:
             )
         self.epoch = epoch
         self.micro_batch_idx = micro_batch_idx
+        self.sample_idx = micro_batch_idx * batch_size
         self._perm = self._build_perm(epoch)
 
     def _build_perm(self, epoch: int) -> torch.Tensor:
@@ -203,21 +206,44 @@ class DeterministicBatchStream:
         return torch.randperm(len(self.dataset), generator=g)
 
     def state_dict(self) -> dict[str, int]:
-        return {"epoch": self.epoch, "micro_batch_idx": self.micro_batch_idx}
+        return {
+            "epoch": self.epoch,
+            "micro_batch_idx": self.micro_batch_idx,
+            "sample_idx": self.sample_idx,
+            "batch_size": self.batch_size,
+            "seed": self.seed,
+            "dataset_len": len(self.dataset),
+        }
 
     def load_state_dict(self, state: dict[str, int]) -> None:
+        if "dataset_len" in state and int(state["dataset_len"]) != len(self.dataset):
+            raise ValueError(
+                f"Checkpoint dataset_len ({state['dataset_len']}) does not match "
+                f"current dataset length ({len(self.dataset)})."
+            )
         self.epoch = int(state["epoch"])
-        self.micro_batch_idx = int(state["micro_batch_idx"])
+        if "seed" in state:
+            self.seed = int(state["seed"])
+        if "sample_idx" in state:
+            self.sample_idx = int(state["sample_idx"])
+        else:
+            saved_bs = int(state.get("batch_size", self.batch_size))
+            self.sample_idx = int(state["micro_batch_idx"]) * saved_bs
+        if self.sample_idx < 0:
+            raise ValueError(f"sample_idx must be >= 0, got {self.sample_idx}")
+        self.micro_batch_idx = self.sample_idx // self.batch_size
         self._perm = self._build_perm(self.epoch)
 
     def next_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.micro_batch_idx >= self.batches_per_epoch:
+        if self.sample_idx + self.batch_size > len(self.dataset):
             self.epoch += 1
+            self.sample_idx = 0
             self.micro_batch_idx = 0
             self._perm = self._build_perm(self.epoch)
 
-        start = self.micro_batch_idx * self.batch_size
+        start = self.sample_idx
         indices = self._perm[start : start + self.batch_size]
+        self.sample_idx += self.batch_size
         self.micro_batch_idx += 1
 
         xs, ys = zip(*(self.dataset[int(idx)] for idx in indices))
@@ -408,6 +434,13 @@ def load_checkpoint(
 ) -> tuple[int, int, float]:
     """Load checkpoint in-place and return `(next_step, tokens_seen, best_val_loss)`."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if "model_config" in ckpt:
+        ckpt_model_cfg = ModelConfig(**ckpt["model_config"])
+        if ckpt_model_cfg != model.config:
+            raise ValueError(
+                f"Checkpoint model_config ({ckpt_model_cfg}) does not match "
+                f"current model.config ({model.config})."
+            )
     model.load_state_dict(ckpt["model"])
     optimizer.load_state_dict(ckpt["optimizer"])
     stream.load_state_dict(ckpt["data_stream"])

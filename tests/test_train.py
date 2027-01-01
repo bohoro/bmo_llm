@@ -587,3 +587,142 @@ def test_compile_model_saves_clean_unprefixed_checkpoint_on_mps(tmp_path: Path) 
     )
     assert all(not k.startswith("_orig_mod.") for k in ckpt["model"].keys())
     assert "tok_emb.weight" in ckpt["model"]
+
+
+def test_batch_stream_resume_across_batch_size_and_seed_changes(tmp_path: Path) -> None:
+    """Resuming stream preserves seed and sample_idx without duplicating or dropping blocks."""
+    # 161 tokens with seq_len=4 -> 40 distinct blocks whose first token IDs are 0, 4, ..., 156.
+    np.arange(161, dtype=np.uint16).tofile(tmp_path / "train_000.bin")
+    ds = TokenShardDataset.from_dir(tmp_path, "train", seq_len=4)
+    assert len(ds) == 40
+
+    stream = DeterministicBatchStream(ds, batch_size=8, seed=123)
+    seen_before: list[int] = []
+    for _ in range(2):
+        bx, _ = stream.next_batch()
+        seen_before.extend(bx[:, 0].tolist())
+    assert len(seen_before) == 16
+    saved_state = stream.state_dict()
+
+    # 1. Decreasing batch_size (8 -> 4) + passing a different constructor seed (42 vs 123)
+    # must restore seed=123 and sample_idx=16, yielding the remaining 24 blocks with 0 duplicates.
+    resumed_small = DeterministicBatchStream(ds, batch_size=4, seed=42)
+    resumed_small.load_state_dict(saved_state)
+    assert resumed_small.seed == 123
+    seen_after_small: list[int] = []
+    for _ in range(6):
+        bx, _ = resumed_small.next_batch()
+        seen_after_small.extend(bx[:, 0].tolist())
+    assert resumed_small.epoch == 0
+    assert set(seen_before).isdisjoint(seen_after_small)
+    assert len(set(seen_before) | set(seen_after_small)) == 40
+
+    # 2. Increasing batch_size (8 -> 16) at sample_idx=16 still fits one full 16-sample batch
+    # in epoch 0 (samples 16..31) rather than falsely jumping straight to epoch 1.
+    resumed_large = DeterministicBatchStream(ds, batch_size=16, seed=123)
+    resumed_large.load_state_dict(saved_state)
+    bx_large, _ = resumed_large.next_batch()
+    assert resumed_large.epoch == 0
+    assert set(seen_before).isdisjoint(bx_large[:, 0].tolist())
+
+    # 3. Mismatched dataset length (e.g., changed seq_len) raises ValueError immediately.
+    ds_diff_seq = TokenShardDataset.from_dir(tmp_path, "train", seq_len=8)
+    bad_stream = DeterministicBatchStream(ds_diff_seq, batch_size=4, seed=123)
+    with pytest.raises(ValueError, match="dataset_len"):
+        bad_stream.load_state_dict(saved_state)
+
+
+def test_load_checkpoint_validates_model_config_and_cli_hydrates_resume(tmp_path: Path) -> None:
+    """load_checkpoint rejects mismatched tie_weights; scripts/train.py inherits saved configs."""
+    import importlib.util
+    import sys
+
+    data_dir = tmp_path / "data"
+    _make_synthetic_dataset(data_dir)
+    device = torch.device("cpu")
+
+    untied_cfg = ModelConfig(
+        vocab_size=ModelConfig.bmo_micro().vocab_size,
+        d_model=ModelConfig.bmo_micro().d_model,
+        n_layers=ModelConfig.bmo_micro().n_layers,
+        n_heads=ModelConfig.bmo_micro().n_heads,
+        n_kv_heads=ModelConfig.bmo_micro().n_kv_heads,
+        d_ff=ModelConfig.bmo_micro().d_ff,
+        max_seq_len=ModelConfig.bmo_micro().max_seq_len,
+        qk_norm=True,
+        tie_weights=False,
+    )
+    tc = TrainConfig(
+        data_dir=str(data_dir),
+        run_dir=str(tmp_path / "run_untied"),
+        seq_len=16,
+        micro_batch_size=4,
+        grad_accum_steps=2,
+        max_steps=5000,
+        max_lr=3e-4,
+        min_lr=3e-5,
+        warmup_steps=250,
+        schedule="cosine",
+        decay_embeddings=False,
+        z_loss_weight=1e-4,
+        dtype="float32",
+        seed=777,
+    )
+    ds = TokenShardDataset.from_dir(data_dir, "train", seq_len=16)
+    stream = DeterministicBatchStream(ds, batch_size=4, seed=777)
+    model_untied = BMOLM(untied_cfg)
+    opt_untied = build_adamw(model_untied, lr=3e-4, decay_embeddings=False)
+    ckpt_path = tmp_path / "untied.pt"
+    from bmo_llm.train import save_checkpoint
+
+    save_checkpoint(
+        ckpt_path,
+        model=model_untied,
+        optimizer=opt_untied,
+        stream=stream,
+        step=1200,
+        tokens_seen=1200 * tc.tokens_per_step,
+        best_val_loss=3.2,
+        train_config=tc,
+        device=device,
+    )
+
+    # Loading an untied checkpoint into a tied BMOLM must raise ValueError instead of clobbering tok_emb.
+    tied_cfg = ModelConfig(
+        vocab_size=untied_cfg.vocab_size,
+        d_model=untied_cfg.d_model,
+        n_layers=untied_cfg.n_layers,
+        n_heads=untied_cfg.n_heads,
+        n_kv_heads=untied_cfg.n_kv_heads,
+        d_ff=untied_cfg.d_ff,
+        max_seq_len=untied_cfg.max_seq_len,
+        qk_norm=True,
+        tie_weights=True,
+    )
+    model_tied = BMOLM(tied_cfg)
+    opt_tied = build_adamw(model_tied, lr=3e-4, decay_embeddings=False)
+    with pytest.raises(ValueError, match="model_config"):
+        load_checkpoint(ckpt_path, model=model_tied, optimizer=opt_tied, stream=stream, device=device)
+
+    # scripts/train.py --resume hydrates saved ModelConfig & TrainConfig while applying explicit overrides.
+    spec = importlib.util.spec_from_file_location("bmo_train_cli", Path("scripts/train.py"))
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cli_mod
+    spec.loader.exec_module(cli_mod)
+
+    parser = cli_mod.build_parser()
+    args = parser.parse_args(["--resume", str(ckpt_path), "--max-steps", "8000"])
+    resolved_mcfg, resolved_tcfg = cli_mod.resolve_configs(args)
+    assert resolved_mcfg == untied_cfg
+    assert resolved_tcfg.max_steps == 8000
+    assert resolved_tcfg.max_lr == 3e-4
+    assert resolved_tcfg.schedule == "cosine"
+    assert resolved_tcfg.z_loss_weight == 1e-4
+    assert resolved_tcfg.decay_embeddings is False
+    assert resolved_tcfg.seed == 777
+    assert resolved_tcfg.run_dir == str(tmp_path / "run_untied")
+
+    bad_args = parser.parse_args(["--resume", str(ckpt_path), "--preset", "flagship"])
+    with pytest.raises(ValueError, match="conflict"):
+        cli_mod.resolve_configs(bad_args)

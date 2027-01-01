@@ -14,7 +14,7 @@ Version-controlled record of our Phase 4 pretraining experiments, ablations, and
 
 ## Stage 1 — `TinyStories` Nano Baseline & Ablations (`bmo_nano`, 25.2M)
 
-Goal: Validate the full training pipeline end-to-end on `TinyStories` (`449.5M` train / `4.53M` val tokens), verify coherent story generation, and lock in our best recipe via 2–3 fast ablations (~15–60 min each) before committing compute to `FineWeb-Edu`.
+Goal: Validate the full training pipeline end-to-end on `TinyStories` (`449.5M` train / `4.53M` val tokens), verify coherent story generation, and lock in our best recipe via 3 matched ablations (`seed=42`, `B=16 × accum=2 × T=512 = 16,384 tok/step`, `2,000` steps = `32.8M` tokens, ~20 min each) before committing compute to `FineWeb-Edu`.
 
 | Run | Hypothesis / Diff | Params | Tokens | FLOPs | Eval Val BPB (410K tok) | Avg tok/s | MFU | Verdict |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -35,7 +35,7 @@ Goal: Train `bmo_micro` → `bmo_nano` → `bmo_flagship` at matched token/param
 
 | Rung | Run | Params | Tokens | FLOPs | Best Val BPB | Avg tok/s | MFU | HellaSwag | PIQA | ARC-E | LAMBADA (acc / ppl) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | `fw_micro` (`bmo_micro`) | 11.6M | ~180–230M | — | — | — | — | — | — | — | — |
+| **1** | `fw_micro` (`bmo_micro`) | 12.5M | ~190–250M | — | — | — | — | — | — | — | — |
 | **2** | `fw_nano` (`bmo_nano`) | 25.2M | ~380–500M | — | — | — | — | — | — | — | — |
 | **3** | `fw_flagship` (`bmo_flagship`) | 73.2M | ~1.1–1.5B | — | — | — | — | — | — | — | — |
 

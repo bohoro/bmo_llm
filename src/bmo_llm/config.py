@@ -117,7 +117,7 @@ class ModelConfig:
 
     @classmethod
     def bmo_micro(cls) -> ModelConfig:
-        """~11.6M Rung-1 preset for fast scaling-ladder runs (~1-1.5 hrs on M4 Pro)."""
+        """~12.5M Rung-1 preset for fast scaling-ladder runs (~1-1.5 hrs on M4 Pro)."""
         return cls(
             vocab_size=32_768,
             d_model=256,

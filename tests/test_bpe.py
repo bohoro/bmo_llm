@@ -97,3 +97,21 @@ def test_invalid_vocab_size_raises() -> None:
     tok = BytePairTokenizer()
     with pytest.raises(ValueError):
         tok.train("hello", vocab_size=256, special_tokens=["<|endoftext|>"])
+
+
+def test_train_never_merges_inside_or_across_special_tokens() -> None:
+    corpus = "Hi.<|endoftext|>Yo.<|endoftext|>" * 20
+    tok = BytePairTokenizer()
+    tok.train(corpus, vocab_size=280, special_tokens=["<|endoftext|>"])
+
+    eot_id = tok.special_tokens["<|endoftext|>"]
+    learned_pieces = [tok.vocab[idx] for idx in range(256, eot_id)]
+    assert learned_pieces, "Expected merges inside 'Hi.' and 'Yo.'"
+    for piece in learned_pieces:
+        assert b"<" not in piece and b"|" not in piece
+
+    encoded = tok.encode("Hi.<|endoftext|>Yo.<|endoftext|>")
+    # Full merge of "Hi." (1 tok) + EOT + "Yo." (1 tok) + EOT -> 4 tokens total.
+    assert len(encoded) == 4
+    assert encoded[1] == eot_id and encoded[3] == eot_id
+    assert tok.decode(encoded) == "Hi.<|endoftext|>Yo.<|endoftext|>"
