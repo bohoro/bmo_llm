@@ -131,12 +131,12 @@ Build a lightweight, reusable eval runner before kicking off long runs:
   - **WSD vs. Cosine:** WSD beat Cosine by `-0.0056 BPB` (`0.6305` vs `0.6361`) while pinning pre-cooldown checkpoints.
   - **Muon (`MuonAdamW`) vs. AdamW:** Landslide `-0.0263 BPB` win (`0.6305 → 0.6042`, **`ppl 5.92`** — **`-0.0397 BPB` total over baseline!**) for only +2.9% wall-clock overhead and 12.5% less static memory (`0.35 GiB`). **Locked in `--qk-norm --optimizer muon --schedule wsd --compile` for Stage 2!**
 
-### 4C. Stage 2 — `FineWeb-Edu` 3-Rung Scaling Ladder & Flagship Run
-- [ ] Prepare tokenized `FineWeb-Edu` shards sized to our calibrated token budget (~1.5B–2B tokens; strict document-level val carve-out).
-- [ ] **Rung 1 — `bmo_micro` (~12.5M, `d=256, L=6`):** Train ~190M–250M tokens (~1–1.5 hrs on M4 Pro), record val BPB & Phase 4A zero-shot scores.
-- [ ] **Rung 2 — `bmo_nano` (~25.2M, `d=384, L=8`):** Train ~380M–500M tokens (~3.5–5 hrs), verify clean power-law BPB drop and LR scaling before committing weekend compute.
-- [ ] **Rung 3 — `bmo_flagship` (~73.2M, `d=512, L=20`):** Run a short 30-min pilot to confirm stability/ETA, then execute the **30–48 hr flagship (hero) pretraining run** (~1.1B–1.5B tokens) with live **TensorBoard** monitoring (loss/BPB, grad norms, tokens/sec, **MFU**, MPS memory, and text samples) and periodic checkpointing.
-- [ ] Run final evaluation suite across all 3 rungs, plot `log(FLOPs)` vs. val BPB & downstream accuracy, and write a brief **Post-Mortem / Results Summary** (what worked, bottlenecks hit, ideas for V2).
+### 4C. Stage 2 — `FineWeb-Edu` 3-Rung Scaling Ladder & Flagship Run *(🔄 In Progress — Rungs 1 & 2 Complete)*
+- [x] Prepare tokenized `FineWeb-Edu` shards (`data/fineweb-edu/`: `1,500,630,130` train tokens across 16 shards at `4.5848 bytes/tok`, `10,653,252` document-disjoint val tokens at `4.5464 bytes/tok`; streamed & tokenized in `3m 48s` @ `6.78M tok/s`).
+- [x] **Rung 1 — `bmo_micro` (`12.5M`, `d=256, L=6`):** Trained `250.0M` tokens (`3,815` steps, `2.11e+16` FLOPs, `1h 15m`, `56,056 tok/s`, `62.9% MFU`, `0.17 GiB` alloc); 819K-tok eval `val_bpb=1.2563` (`ppl=52.40`), all 4 zero-shot benchmarks above chance (`HellaSwag 34.8%`, `PIQA 57.6%`, `ARC-Easy 39.6%`, `LAMBADA 11.6% / ppl 1328.2`).
+- [x] **Rung 2 — `bmo_nano` (`25.2M`, `d=384, L=8`):** Trained `500.0M` tokens (`7,630` steps, `8.49e+16` FLOPs, `28,467 tok/s`, `64.2% MFU`, `0.35 GiB` alloc); clean power-law drop to `val_bpb=1.1604` (`-0.0959 BPB`, `ppl=38.74`, `α ≈ -0.057`) with monotonic gains across every benchmark (`HellaSwag 36.4%`, `PIQA 58.4%`, `ARC-Easy 41.8%`, `LAMBADA 12.6% / ppl 499.8`).
+- [ ] **Rung 3 — `bmo_flagship` (`73.2M`, `d=512, L=20`):** Pre-flight verified on MPS (`8,188 tok/s` / `54.6% MFU` at `accum=1`, `0.88 GiB` alloc / `7.28 GiB` driver, compiled `MuonAdamW` save/resume passed). Next: run a short 30-min pilot to confirm LR/stability, then execute the **35–46 hr flagship (hero) pretraining run** (`~1.1B–1.5B` tokens) with live **TensorBoard** monitoring and periodic checkpointing.
+- [ ] Run final evaluation suite across all 3 rungs, regenerate `docs/scaling_ladder.png` with all 3 points, and complete the **Post-Mortem / Results Summary** in [EXPERIMENTS.md](EXPERIMENTS.md).
 
 **Exit Gate:** Trained `bmo_llm` flagship checkpoint on `FineWeb-Edu`, reproducible eval table (BPB + downstream scores + generations), and clear takeaways for V2.
 

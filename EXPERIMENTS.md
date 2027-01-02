@@ -31,18 +31,26 @@ Goal: Validate the full training pipeline end-to-end on `TinyStories` (`449.5M` 
 
 ## Stage 2 — `FineWeb-Edu` 3-Rung Scaling Ladder & Flagship Run
 
-Goal: Train `bmo_micro` → `bmo_nano` → `bmo_flagship` at matched token/parameter budgets (`~15–20× N`), verify clean power-law `val/bpb` scaling on `log(FLOPs)`, and track zero-shot benchmark lift-off above random chance (`HellaSwag 25%`, `PIQA 50%`, `ARC-Easy 25%`, `LAMBADA`).
+Goal: Train `bmo_micro` → `bmo_nano` → `bmo_flagship` on `data/fineweb-edu` (`1.50B` train tokens at `4.5848 bytes/tok`, `10.65M` document-disjoint val tokens at `4.5464 bytes/tok`, tokenized in `3m 48s` @ `6.78M tok/s`) at Chinchilla-matched `~20× N` token budgets using our locked-in Stage 1 winning recipe (`--qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile`, `seq_len=512`, `65,536` tok/step), verify clean power-law `val/bpb` scaling on `log(FLOPs)`, and track zero-shot benchmark lift-off above random chance (`HellaSwag 25%`, `PIQA 50%`, `ARC-Easy 25%`, `LAMBADA 0%`).
 
-| Rung | Run | Params | Tokens | FLOPs | Best Val BPB | Avg tok/s | MFU | HellaSwag | PIQA | ARC-E | LAMBADA (acc / ppl) |
-| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1** | `fw_micro` (`bmo_micro`) | 12.5M | ~190–250M | — | — | — | — | — | — | — | — |
-| **2** | `fw_nano` (`bmo_nano`) | 25.2M | ~380–500M | — | — | — | — | — | — | — | — |
-| **3** | `fw_flagship` (`bmo_flagship`) | 73.2M | ~1.1–1.5B | — | — | — | — | — | — | — | — |
+| Rung | Run | Params | Tokens | FLOPs | Val BPB *(819K eval / train best)* | Perplexity | Avg tok/s | MFU | HellaSwag | PIQA | ARC-E | LAMBADA (acc / ppl) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | `fw_micro` (`bmo_micro`) | 12.5M | 250.0M | `2.11e+16` | **1.2563** *(1.2525)* | `52.40` | `56,056` | **62.9%** | `34.8%` | `57.6%` | `39.6%` | `11.6%` / `1328.2` |
+| **2** | `fw_nano` (`bmo_nano`) | 25.2M | 500.0M | `8.49e+16` | **1.1604** *(1.1568)* | `38.74` | `28,467` | **64.2%** | `36.4%` | `58.4%` | `41.8%` | `12.6%` / `499.8` |
+| **3** | `fw_flagship` (`bmo_flagship`) | 73.2M | ~1.1–1.5B *(queued)* | — | — | — | *~8.2–9.0k* | *~55–60%* | — | — | — | — |
 
-*(Scaling-ladder PNG plot will be embedded here once Rungs 1–3 complete: `![Scaling Ladder](docs/scaling_ladder.png)`.)*
+*(Zero-shot scores evaluated via `scripts/eval.py` with `--max-examples 500`, reporting byte-normalized `acc_norm` for HellaSwag/PIQA/ARC-Easy and exact-match final-word accuracy + perplexity for LAMBADA.)*
+
+### Rungs 1–2 Key Observations
+- **Textbook compute scaling (`4.0×` FLOPs):** Scaling from `fw_micro` (`2.11e+16` FLOPs) to `fw_nano` (`8.49e+16` FLOPs) dropped standardized `val_bpb` by **`-0.0959 BPB`** (`1.2563 → 1.1604`, perplexity **`-26.1%`** from `52.40 → 38.74`), corresponding to a compute power-law exponent of **`α ≈ -0.057`** right in line with Chinchilla scaling theory.
+- **Monotonic zero-shot lift-off:** Every benchmark cleared random chance on Rung 1 (`+7.6` to `+14.6 pp` above chance) and improved monotonically on Rung 2, with LAMBADA perplexity falling **2.66×** (`1328.2 → 499.8`) and raw ARC-Easy reaching `44.0%` (`acc_norm 41.8%`).
+- **WSD cooldown & Muon amortization:** Both rungs saw crisp drops across the final 15% linear cooldown (`-0.0462 BPB` on `fw_micro`, `-0.0546 BPB` on `fw_nano`) with zero gradient spikes (`gnorm 2.77 → 0.30` and `4.35 → 0.26`). Using `grad_accum_steps=4/8` amortized Muon's Newton-Schulz steps across micro-batches, sustaining **`62.9%–64.2% MFU`** at `0.17–0.35 GiB` allocated MPS memory.
+- **Rung 3 (`fw_flagship`) pre-flight status:** Verified zero CPU fallbacks (`PYTORCH_ENABLE_MPS_FALLBACK=0`), compiled `MuonAdamW` MPS save/resume parity, `8,188 tok/s` (`54.6% MFU` at `accum=1`, expected `~8.6–9.0k tok/s` at `accum=8`), and `0.88 GiB` alloc / `7.28 GiB` driver memory. Paused prior to launching the ~30-min Flagship pilot + full hero run.
+
+![FineWeb-Edu Scaling Ladder](docs/scaling_ladder.png)
 
 ---
 
 ## Post-Mortem & V2 Takeaways
 
-*(To be filled in after the Flagship run completes.)*
+*(Preliminary takeaways logged above for Rungs 1–2; final post-mortem to be completed after Rung 3 `fw_flagship` finishes.)*

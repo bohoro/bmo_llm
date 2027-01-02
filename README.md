@@ -16,7 +16,7 @@ The V1 goal is to pretrain the strongest modern LLM we can within the compute an
 | **3** | Training loop, WSD/Cosine schedules, O(1) deterministic resume, TensorBoard & MPS profiling | ✅ Complete |
 | **4A** | Evaluation harness (BPB, prompt suites, HellaSwag/PIQA/ARC-Easy/LAMBADA) & reporting | ✅ Complete |
 | **4B** | `TinyStories` Nano baseline & controlled ablations (QK-Norm + LR, Cosine vs. WSD, **Muon vs. AdamW**) | ✅ Complete |
-| **4C** | `FineWeb-Edu` 3-rung scaling ladder (`bmo_micro` → `bmo_nano` → `bmo_flagship` hero run) | 🔜 Next |
+| **4C** | `FineWeb-Edu` 3-rung scaling ladder (`bmo_micro` ✅ → `bmo_nano` ✅ → `bmo_flagship` next) | 🔄 In Progress |
 | **V2+** | Mid-training (long context & curated data), Post-training (chat SFT / DPO), optional CUDA scaling | Planned |
 
 All **85 unit & integration tests** pass across CPU and MPS (`pytest`).
@@ -85,9 +85,25 @@ Four matched `2,000`-step runs (`32.8M` tokens, `5.57e+15` FLOPs, `B=16 × accum
 | `ts_nano_qknorm_lr2e3` | + `--qk-norm`, `lr=2e-3 → 2e-4`, WSD | `0.6305` | `6.40` | `28,501` | 64.3% | `0.40 GiB` |
 | **`ts_nano_qknorm_muon`** | **+ `--optimizer muon` (`MuonAdamW`), WSD** | **`0.6042`** *(-0.0397)* | **`5.92`** | `27,464` | 62.0% | **`0.35 GiB`** |
 
-- **Key result:** **`MuonAdamW`** cut `0.0263 BPB` (`-0.48` perplexity) off AdamW at identical FLOPs for only `+2.9%` wall-clock overhead and `12.5%` less static memory, locking in **`--qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile`** for our upcoming `FineWeb-Edu` 3-rung scaling ladder. See [EXPERIMENTS.md](EXPERIMENTS.md) for full notes and sample generations.
+- **Key result:** **`MuonAdamW`** cut `0.0263 BPB` (`-0.48` perplexity) off AdamW at identical FLOPs for only `+2.9%` wall-clock overhead and `12.5%` less static memory, locking in **`--qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile`** for our `FineWeb-Edu` 3-rung scaling ladder. See [EXPERIMENTS.md](EXPERIMENTS.md) for full notes.
 
 ![TinyStories Ablations](docs/tinystories_ablations.png)
+
+---
+
+## Phase 4C Results — `FineWeb-Edu` Scaling Ladder (Rungs 1–2 Complete)
+
+Trained on `1.50B` `FineWeb-Edu` tokens (`10.65M` document-disjoint val tokens, `4.58 bytes/tok`) at Chinchilla-matched `~20× N` budgets using our locked-in Stage 1 winning recipe (`--qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile`, `seq_len=512`, `65,536` tok/step), evaluated on `819,200` held-out validation tokens and `n=500` examples per zero-shot benchmark:
+
+| Rung | Run | Params | Tokens | FLOPs | Eval Val BPB | Perplexity | Avg tok/s | MFU | HellaSwag | PIQA | ARC-E | LAMBADA (acc / ppl) |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | `fw_micro` | `12.5M` | `250.0M` | `2.11e+16` | `1.2563` | `52.40` | `56,056` | `62.9%` | `34.8%` | `57.6%` | `39.6%` | `11.6%` / `1328.2` |
+| **2** | `fw_nano` | `25.2M` | `500.0M` | `8.49e+16` | **`1.1604`** | **`38.74`** | `28,467` | **`64.2%`** | **`36.4%`** | **`58.4%`** | **`41.8%`** | **`12.6%` / `499.8`** |
+| **3** | `fw_flagship` | `73.2M` | `~1.1–1.5B` | *(next)* | — | — | *~8.2–9.0k* | *~55–60%* | — | — | — | — |
+
+- **Key results:** Doubling model & data scale (`4.0×` FLOPs) dropped validation BPB by **`-0.0959 BPB`** (`-26.1%` perplexity, compute power-law exponent `α ≈ -0.057`), lifted every zero-shot benchmark monotonically above chance (`+7.6` to `+16.8 pp`), and cut LAMBADA perplexity **2.66×** (`1328.2 → 499.8`). Rung 3 (`bmo_flagship`, `73.2M`) is pre-flight verified on MPS and queued next.
+
+![FineWeb-Edu Scaling Ladder](docs/scaling_ladder.png)
 
 ---
 
@@ -101,7 +117,8 @@ bmo_llm/
 ├── LICENSE                     # MIT License
 ├── pyproject.toml              # Python 3.12 + uv dependency manifest
 ├── docs/
-│   └── tinystories_ablations.png
+│   ├── tinystories_ablations.png
+│   └── scaling_ladder.png
 ├── src/bmo_llm/
 │   ├── bpe.py                  # Phase 1A: educational byte-level BPE from scratch
 │   ├── tokenizer.py            # Phase 1B: Rust BPE wrapper + Llama-3 regex + 16 specials
@@ -128,7 +145,7 @@ bmo_llm/
 
 ---
 
-## Reproducing Everything Through Phase 4B
+## Reproducing Everything Through Phase 4C (Rungs 1–2)
 
 ### Prerequisites
 - macOS on Apple Silicon (tested on **M4 Pro, 48 GB Unified Memory**; CPU fallback also supported for tests)
@@ -221,6 +238,51 @@ Resume cleanly from any checkpoint (`--resume` automatically hydrates saved `Mod
 .venv/bin/python scripts/report.py \
   --runs runs/ts_nano_baseline runs/ts_nano_qknorm_cosine runs/ts_nano_qknorm_lr2e3 runs/ts_nano_qknorm_muon \
   --plot docs/tinystories_ablations.png
+```
+
+### 9. Reproduce the `FineWeb-Edu` Scaling Ladder (Phase 4C, Rungs 1–2)
+Tokenize `1.5B` `FineWeb-Edu` train tokens + `10M` document-disjoint val tokens (~`3.0 GiB`, ~4 min):
+```bash
+.venv/bin/python scripts/prepare_data.py \
+  --dataset fineweb-edu \
+  --val-tokens 10000000 \
+  --max-train-tokens 1500000000
+```
+
+Train Rung 1 (`fw_micro`, ~1h 15m) and Rung 2 (`fw_nano`, ~5 hrs):
+```bash
+# Rung 1: bmo_micro (12.5M, 250M tokens, 65,536 tok/step)
+.venv/bin/python scripts/train.py \
+  --preset micro --data-dir data/fineweb-edu --run-dir runs/fw_micro \
+  --qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile \
+  --seq-len 512 --micro-batch-size 32 --grad-accum-steps 4 --max-steps 3815 \
+  --max-lr 2e-3 --min-lr 2e-4 --warmup-steps 200 \
+  --log-interval 25 --eval-interval 250 --eval-batches 40 \
+  --sample-interval 500 --checkpoint-interval 500 --keep-last-k 3
+
+# Rung 2: bmo_nano (25.2M, 500M tokens, 65,536 tok/step)
+.venv/bin/python scripts/train.py \
+  --preset nano --data-dir data/fineweb-edu --run-dir runs/fw_nano \
+  --qk-norm --optimizer muon --schedule wsd --decay-frac 0.15 --compile \
+  --seq-len 512 --micro-batch-size 16 --grad-accum-steps 8 --max-steps 7630 \
+  --max-lr 2e-3 --min-lr 2e-4 --warmup-steps 300 \
+  --log-interval 50 --eval-interval 500 --eval-batches 80 \
+  --sample-interval 1000 --checkpoint-interval 1000 --keep-last-k 3
+```
+
+Evaluate each rung across Val BPB, all 4 zero-shot benchmarks, and general prompts, then regenerate the scaling plot:
+```bash
+for run in fw_micro fw_nano; do
+  .venv/bin/python scripts/eval.py \
+    --checkpoint runs/${run}/checkpoints/best.pt \
+    --data-dir data/fineweb-edu --val-batches 100 --batch-size 16 \
+    --benchmarks hellaswag piqa arc_easy lambada --max-examples 500 \
+    --prompt-suite general --output-json runs/${run}/eval_best.json
+done
+
+.venv/bin/python scripts/report.py \
+  --runs runs/fw_micro runs/fw_nano \
+  --plot docs/scaling_ladder.png
 ```
 
 ---
